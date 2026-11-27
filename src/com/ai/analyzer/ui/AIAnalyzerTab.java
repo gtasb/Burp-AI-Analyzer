@@ -5,6 +5,8 @@ import burp.api.montoya.core.ToolType;
 import burp.api.montoya.http.message.HttpRequestResponse;
 
 import com.ai.analyzer.core.AgentApiClient;
+import com.ai.analyzer.project.ProjectContext;
+import com.ai.analyzer.project.ProjectManager;
 import com.ai.analyzer.core.RequestData;
 import com.ai.analyzer.scan.pscan.PassiveScanApiClient;
 import com.ai.analyzer.scan.pscan.PassiveScanManager;
@@ -43,6 +45,13 @@ public class AIAnalyzerTab extends JPanel {
     private final AgentApiClient organizerClient;
     private com.ai.analyzer.agent.organizer.OrganizerCoordinator organizerCoordinator;
     private final PreScanFilterManager preScanFilterManager;
+    /** 项目：会话、资产图谱、agent 状态的隔离边界 */
+    private final ProjectManager projectManager;
+    private ProjectBar projectBar;
+    private ProjectManagePanel projectManagePanel;
+    private GraphViewerPanel graphViewerPanel;
+    /** 切换进行中：拒绝重复切换 */
+    private final java.util.concurrent.atomic.AtomicBoolean switchingProject = new java.util.concurrent.atomic.AtomicBoolean();
     private SettingsPanel settingsPanel;
 
     private HttpRequestEditor requestEditor;
@@ -189,12 +198,39 @@ public class AIAnalyzerTab extends JPanel {
         this.responseEditor = api.userInterface().createHttpResponseEditor();
         this.requestList = new ArrayList<>();
 
+        // 项目管理器先用回落目录打开；设置加载后经 onWorkplaceRootChanged 切到配置的工作区根
+        this.projectManager = new ProjectManager(null,
+                msg -> api.logging().logToError("[Project] " + msg));
+        // 先不绑定：设置加载后才知道真正的工作区根，提前绑定会在回落目录里写状态文件
+        projectManager.addListener(change -> {
+            if (change == ProjectManager.Change.SWITCHED) {
+                // 工作区根变化或切换完成：在调用线程重绑（会取消各 agent 的在途流），界面回 EDT 刷新
+                bindClientsToCurrentProject();
+                SwingUtilities.invokeLater(this::onProjectSwitched);
+            }
+        });
+
         // 先创建 settingsPanel，createMainPanel 里的 syncApiConfigToPassiveScan 会用到它
         settingsPanel = new SettingsPanel(api, apiClient, preScanFilterManager,
             null, null, createSettingsHost());
 
         initializeUI();
+        passiveScanManager.setProjectSupplier(projectManager::current);
         settingsPanel.autoLoadSettings();
+        // 设置没有改变工作区根（未配置或与回落目录相同）时不会触发 SWITCHED，这里补绑一次
+        if (apiClient.project() != projectManager.current()) {
+            bindClientsToCurrentProject();
+            SwingUtilities.invokeLater(this::onProjectSwitched);
+        }
+        uiReady = true;
+        // 项目元数据变化（改范围/说明）后被动运行时的提示词要重建；删除的项目释放其运行时
+        projectManager.addListener(change -> {
+            if (change == ProjectManager.Change.PROJECTS && passiveScanManager != null
+                    && passiveScanManager.getApiClient() != null) {
+                passiveScanManager.getApiClient().releaseClosedProjects();
+                passiveScanManager.getApiClient().releaseProject(projectManager.current());
+            }
+        });
         if (activeAnalysisPanel != null) {
             activeAnalysisPanel.reloadRunHistory();
         }
@@ -216,8 +252,12 @@ public class AIAnalyzerTab extends JPanel {
         settingsPanel.setActiveAnalysisPanel(activeAnalysisPanel);
         settingsPanel.addTabsTo(mainTabbedPane);
 
-        // 资产图谱可视化：按 Origin 查看当前 SQLite 资产图谱
-        mainTabbedPane.addTab("资产图谱", new GraphViewerPanel());
+        projectManagePanel = new ProjectManagePanel(projectManager, this::switchProject);
+        mainTabbedPane.insertTab("项目", null, projectManagePanel, "项目管理：会话与资产图谱按项目隔离", 1);
+
+        // 资产图谱可视化：按 Origin 查看当前项目的 SQLite 资产图谱
+        graphViewerPanel = new GraphViewerPanel(projectManager);
+        mainTabbedPane.addTab("资产图谱", graphViewerPanel);
 
         JPanel mcpTrafficPanel = createMcpTrafficTabPanel();
         mainTabbedPane.addTab("Logger", mcpTrafficPanel);
@@ -225,7 +265,121 @@ public class AIAnalyzerTab extends JPanel {
         JPanel debugPanel = createDebugLogTabPanel();
         mainTabbedPane.addTab("Debug", debugPanel);
 
+        projectBar = new ProjectBar(projectManager, this::switchProject);
+        add(projectBar, BorderLayout.NORTH);
         add(mainTabbedPane, BorderLayout.CENTER);
+    }
+
+    // ================= 项目切换 =================
+
+    public ProjectManager getProjectManager() {
+        return projectManager;
+    }
+
+    private void bindClientsToCurrentProject() {
+        ProjectContext ctx = projectManager.current();
+        apiClient.bindProject(ctx);
+        sidebarApiClient.bindProject(ctx);
+        organizerClient.bindProject(ctx);
+    }
+
+    /**
+     * 所有项目变更（切换项目、更换工作区根）在这一个线程上串行执行：
+     * 两者并发时，各自的 SWITCHED 监听会以不确定的顺序重绑客户端，可能把 agent 绑到已关闭的旧项目上。
+     */
+    private final java.util.concurrent.ExecutorService projectOps =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "AI-Project-Ops");
+                t.setDaemon(true);
+                return t;
+            });
+    /** 构造完成前（设置加载期间）的根变更同步执行，后续补绑逻辑依赖它已生效 */
+    private volatile boolean uiReady;
+
+    /** 切换项目：先停前台 agent 并限时等待收尾，再切换。被动扫描不停（在途任务已绑定所属项目）。 */
+    public void switchProject(String projectId) {
+        if (projectId == null) return;
+        runProjectOp(() -> {
+            if (!projectId.equals(projectManager.current().id())) {
+                projectManager.switchTo(projectId);
+            }
+        });
+    }
+
+    private void changeWorkplaceRoot(java.nio.file.Path root) {
+        if (!uiReady) {
+            projectManager.setRoot(root);
+            return;
+        }
+        runProjectOp(() -> projectManager.setRoot(root));
+    }
+
+    private void runProjectOp(Runnable op) {
+        if (!switchingProject.compareAndSet(false, true)) {
+            // 已有变更在排队：串行执行器保证顺序，这里只需排进去
+        }
+        onEdt(() -> {
+            if (projectBar != null) projectBar.setSwitching(true);
+            stopAnalysis();
+            sidebarApiClient.cancelStreaming();
+        });
+        projectOps.submit(() -> {
+            try {
+                awaitForegroundIdle(8_000);
+                // 仍未收尾的流已被取消，它们绑定的是旧项目，迟到的结果只会落回旧项目
+                op.run();
+            } catch (Exception e) {
+                SwingUtilities.invokeLater(() -> ProjectManagePanel.showError(this, "切换项目失败: " + e.getMessage()));
+            } finally {
+                switchingProject.set(false);
+                SwingUtilities.invokeLater(() -> {
+                    if (projectBar != null) projectBar.setSwitching(false);
+                });
+            }
+        });
+    }
+
+    private void awaitForegroundIdle(long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        if (organizerCoordinator != null) {
+            organizerCoordinator.awaitIdle(Math.max(0, deadline - System.currentTimeMillis()));
+        }
+        while (System.currentTimeMillis() < deadline
+                && (apiClient.isAnalysisInFlight() || sidebarApiClient.isAnalysisInFlight()
+                || organizerClient.isAnalysisInFlight())) {
+            Thread.sleep(100);
+        }
+    }
+
+    private static void onEdt(Runnable r) {
+        if (SwingUtilities.isEventDispatchThread()) r.run();
+        else {
+            try {
+                SwingUtilities.invokeAndWait(r);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** 切换完成后的界面刷新（EDT）。 */
+    private void onProjectSwitched() {
+        if (activeAnalysisPanel != null) {
+            activeAnalysisPanel.resetForProject();
+        }
+        rebuildPassiveScanTable();
+        api.logging().logToOutput("[Project] 当前项目: " + projectManager.current().project().name());
+    }
+
+    /** 被动结果表只显示当前项目的结果。 */
+    private void rebuildPassiveScanTable() {
+        if (passiveScanTableModel == null || passiveScanManager == null) return;
+        passiveScanTable.clearSelection();
+        passiveScanTableModel.setRowCount(0);
+        clearHttpEditors();
+        if (passiveScanResultPane != null) passiveScanResultPane.setText("");
+        for (ScanResult r : passiveScanManager.getScanResults(projectManager.current())) {
+            updatePassiveScanTable(r);
+        }
     }
 
     private SettingsPanel.SettingsHost createSettingsHost() {
@@ -267,6 +421,43 @@ public class AIAnalyzerTab extends JPanel {
                 if (activeAnalysisPanel != null && activeAnalysisPanel.getPromptArea() != null) {
                     activeAnalysisPanel.getPromptArea().setText(prompt);
                 }
+            }
+
+            @Override
+            public void onWorkplaceRootChanged(String workplaceRoot) {
+                changeWorkplaceRoot(workplaceRoot == null || workplaceRoot.isBlank()
+                        ? null : java.nio.file.Path.of(workplaceRoot));
+            }
+
+            @Override
+            public String currentProjectDataDir() {
+                return projectManager.current().dataDir().toString();
+            }
+
+            @Override
+            public void releaseCurrentGraphFile() {
+                projectManager.current().graph().releaseFile();
+            }
+
+            @Override
+            public Runnable graphFileReleaserForCurrentProject() {
+                ProjectContext ctx = projectManager.current();
+                return () -> ctx.graph().releaseFile();
+            }
+
+            @Override
+            public java.nio.file.Path currentAgentStateHome() {
+                return projectManager.current().agentStateHome();
+            }
+
+            @Override
+            public String currentProjectName() {
+                return projectManager.current().project().name();
+            }
+
+            @Override
+            public java.nio.file.Path currentChatHistoryFile() {
+                return projectManager.current().chatHistoryFile();
             }
 
             @Override
@@ -572,6 +763,8 @@ public class AIAnalyzerTab extends JPanel {
                 () -> settingsPanel == null || settingsPanel.isOrganizerAutoContinue(),
                 () -> settingsPanel == null ? 0 : settingsPanel.getOrganizerMaxRounds());
         activeAnalysisPanel.setOnRunCompleted(organizerCoordinator::onActiveRunCompleted);
+        // 续跑前同时核对项目与会话仍是当前的，避免整理结论投进别的会话
+        organizerCoordinator.setActiveClient(apiClient);
         activeAnalysisPanel.setOnRunStarted(organizerCoordinator::resetLoop);
         activeAnalysisPanel.bindAutoContinue(settingsPanel::isOrganizerAutoContinue,
                 settingsPanel::setOrganizerAutoContinue);
@@ -988,7 +1181,8 @@ public class AIAnalyzerTab extends JPanel {
     }
 
     private void clearPassiveScanResults() {
-        passiveScanManager.clearResults();
+        // 只清当前项目的结果，其他项目的后台扫描结果保留
+        passiveScanManager.clearResults(projectManager.current());
         passiveScanTableModel.setRowCount(0);
         passiveScanProgressBar.setValue(0);
         passiveScanStatusLabel.setText("就绪");
@@ -1056,6 +1250,8 @@ public class AIAnalyzerTab extends JPanel {
     }
 
     private void updatePassiveScanTable(ScanResult result) {
+        // 其他项目的后台结果不显示；切回该项目时由 rebuildPassiveScanTable 重新列出
+        if (result.getProject() != null && result.getProject() != projectManager.current()) return;
         int existingRow = -1;
         for (int i = 0; i < passiveScanTableModel.getRowCount(); i++) {
             Integer id = (Integer) passiveScanTableModel.getValueAt(i, 0);
@@ -1334,6 +1530,7 @@ public class AIAnalyzerTab extends JPanel {
     private void showPassiveScanStats() {        if (passiveScanManager == null) return;
 
         Map<ScanResult.RiskLevel, Integer> stats = passiveScanManager.getStatsByRiskLevel();
+        // 注：统计为全部项目合计
 
         StringBuilder sb = new StringBuilder();
         sb.append("被动扫描统计\n");
@@ -1716,6 +1913,18 @@ public class AIAnalyzerTab extends JPanel {
 
     /** 插件卸载时释放主动审计管理器（否则其队列/监听一直挂在 Scanner 上）。 */
     public void disposeForUnload() {
+        // 先停所有在途分析，再释放运行时；最后关闭项目（落盘、释放 SQLite 句柄）
+        try { stopAnalysis(); } catch (Exception ignored) { }
+        if (passiveScanManager != null) {
+            try { passiveScanManager.stopPassiveScan(); } catch (Exception ignored) { }
+        }
+        if (projectBar != null) projectBar.dispose();
+        if (projectManagePanel != null) projectManagePanel.dispose();
+        if (graphViewerPanel != null) graphViewerPanel.dispose();
+        // 解绑会触发各 ChatPanel 的切换前钩子，把防抖中尚未落盘的聊天写回原项目
+        for (AgentApiClient c : new AgentApiClient[]{sidebarApiClient, apiClient, organizerClient}) {
+            try { c.bindProject(null); } catch (Exception ignored) { }
+        }
         if (activeAuditManager != null) {
             try {
                 activeAuditManager.dispose();
@@ -1731,6 +1940,8 @@ public class AIAnalyzerTab extends JPanel {
         if (organizerClient != null) {
             try { organizerClient.shutdownForUnload(); } catch (Exception ignored) { }
         }
+        projectOps.shutdownNow();
+        try { projectManager.close(); } catch (Exception ignored) { }
     }
 
     private void clearHttpEditors() {

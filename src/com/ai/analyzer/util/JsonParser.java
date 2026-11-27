@@ -50,7 +50,7 @@ public class JsonParser {
             
             // 解析 value
             ParseResult pr = parseJsonValue(jsonStr, i);
-            if (pr != null) {
+            if (pr != null && pr.endIndex > i) {
                 result.put(key, pr.value);
                 i = pr.endIndex;
             } else {
@@ -260,7 +260,7 @@ public class JsonParser {
             if (i >= arrContent.length()) break;
             
             ParseResult pr = parseJsonValue(arrContent, i);
-            if (pr != null) {
+            if (pr != null && pr.endIndex > i) { // 不前进（如 "[}]"）会死循环
                 list.add(pr.value);
                 i = pr.endIndex;
             } else {

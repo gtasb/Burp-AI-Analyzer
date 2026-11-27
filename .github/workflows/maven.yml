@@ -8,6 +8,7 @@ on:
         required: false
   push:
     branches: [ "main", "master" ]
+    tags: [ "v*" ]  # 只写 branches 时推 tag 不会触发，下面的 release job 永远走不到
   pull_request:
     branches: [ "main", "master" ]
 
@@ -90,9 +91,12 @@ jobs:
     - name: Determine release tag
       id: tag
       shell: bash
+      env:
+        # 经环境变量传入，避免把用户输入直接拼进脚本
+        RELEASE_INPUT: ${{ inputs.release }}
       run: |
         if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-          echo "tag=${{ inputs.release }}" >> "$GITHUB_OUTPUT"
+          echo "tag=${RELEASE_INPUT}" >> "$GITHUB_OUTPUT"
         else
           echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
         fi

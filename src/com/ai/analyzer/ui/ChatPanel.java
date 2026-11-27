@@ -33,9 +33,17 @@ public class ChatPanel extends JPanel {
     private JScrollPane chatScrollPane;
     private HttpRequestResponse currentRequest;
     private String lastSentRequestFingerprint;
-    private boolean isStreaming = false;
-    private SwingWorker<Void, String> currentWorker;
+    private volatile boolean isStreaming = false;
+    /** 有尚未落盘的共享历史改动（防抖中）；切项目前据此决定是否 flush。 */
+    private volatile boolean saveDirty;
+    private volatile SwingWorker<Void, String> currentWorker;
     private volatile int streamRunId = 0;
+    /** 本面板当前渲染/保存所对应的项目代数与项目（与 apiClient.projectEpoch() 不一致即需重载） */
+    private volatile long boundEpoch;
+    private volatile com.ai.analyzer.project.ProjectContext boundProject;
+    /** 切换项目前：停流并把待保存的历史写回旧项目（在 bindProject 的调用线程上执行） */
+    private final java.util.function.Consumer<com.ai.analyzer.project.ProjectContext> beforeProjectSwitch =
+            old -> onBeforeProjectSwitch();
     /** 「模型行为」开关默认打开（见行为按钮初始选中状态），日志收集也必须默认开启 */
     private boolean debugEnabled = true;
     private JTextArea debugLogArea;
@@ -61,18 +69,25 @@ public class ChatPanel extends JPanel {
     public ChatPanel(MontoyaApi api, AgentApiClient apiClient) {
         this.api = api;
         this.apiClient = apiClient;
-        
-        initializeUI();
-        
-        if (apiClient.getSharedChatUiHistorySize() == 0) {
-            loadChatHistory();
-        } else {
-            syncChatAreaFromSharedHistory();
-        }
 
-        sharedHistoryListener = () ->
-            SwingUtilities.invokeLater(this::syncChatAreaFromSharedHistory);
+        initializeUI();
+
+        bindToClientProject();
+        // 同一项目 epoch 只有一个面板从磁盘加载历史，其余面板直接从共享历史渲染（避免重复加载）
+        if (apiClient.claimSharedHistoryLoad(boundEpoch)) {
+            loadChatHistory();
+        }
+        syncChatAreaFromSharedHistory();
+
+        sharedHistoryListener = () -> SwingUtilities.invokeLater(() -> {
+            if (apiClient.projectEpoch() != boundEpoch) {
+                reloadForProject();
+            } else {
+                syncChatAreaFromSharedHistory();
+            }
+        });
         apiClient.addChatUiListener(sharedHistoryListener);
+        apiClient.addBeforeProjectSwitchListener(beforeProjectSwitch);
         // 面板从窗口层级移除后注销监听，避免 Burp 反复创建编辑器导致监听器/实例泄漏
         addHierarchyListener(e -> {
             if ((e.getChangeFlags() & java.awt.event.HierarchyEvent.DISPLAYABILITY_CHANGED) != 0
@@ -89,9 +104,78 @@ public class ChatPanel extends JPanel {
         if (disposed) return;
         disposed = true;
         if (apiClient != null) {
+            // 卸载前把未落盘的内容写回本面板所属项目
+            flushPendingSave();
             apiClient.removeChatUiListener(sharedHistoryListener);
             apiClient.removeModelBehaviorConsumer(modelBehaviorConsumer);
+            apiClient.removeBeforeProjectSwitchListener(beforeProjectSwitch);
         }
+    }
+
+    // ========== 项目绑定 ==========
+
+    private void bindToClientProject() {
+        boundEpoch = apiClient.projectEpoch();
+        boundProject = apiClient.project();
+        chatHistoryFile = fileFor(boundProject);
+    }
+
+    private File fileFor(com.ai.analyzer.project.ProjectContext ctx) {
+        java.nio.file.Path p = ctx != null ? ctx.chatHistoryFile() : null;
+        return p != null ? p.toFile() : defaultChatHistoryFile;
+    }
+
+    /**
+     * 切换项目前（bindProject 的调用线程，可能不是 EDT）：只做线程安全的事——
+     * 有未落盘改动就把当前（旧项目的）共享历史写回旧项目。停流、停定时器、清界面状态都在
+     * EDT 上的 {@link #reloadForProject()} 里做；迟到的 done/定时器靠 epoch 比对自行作废。
+     */
+    private void onBeforeProjectSwitch() {
+        if (saveDirty) {
+            saveChatHistory();
+        }
+    }
+
+    /** EDT：有待保存（防抖中）的内容时立即写盘。 */
+    private void flushPendingSave() {
+        javax.swing.Timer t = saveDebouncerTimer;
+        if (t != null && t.isRunning()) {
+            t.stop();
+        }
+        if (saveDirty) {
+            saveChatHistory();
+        }
+    }
+
+    /** 项目 epoch 变化后（EDT）：清掉旧项目的全部面板状态并从新项目重载历史。 */
+    private void reloadForProject() {
+        javax.swing.Timer t = saveDebouncerTimer;
+        if (t != null) t.stop();
+        streamRunId++;
+        SwingWorker<Void, String> w = currentWorker;
+        if (w != null && !w.isDone()) {
+            w.cancel(true);
+        }
+        currentWorker = null;
+        isStreaming = false;
+        if (sendButton != null) sendButton.setEnabled(true);
+        if (stopButton != null) stopButton.setEnabled(false);
+        apiClient.removeModelBehaviorConsumer(modelBehaviorConsumer);
+        currentRequest = null;
+        lastSentRequestFingerprint = null;
+        currentThinking.setLength(0);
+        thinkingLineStart = -1;
+        lastThinkingRenderAt = 0;
+        if (debugLogArea != null) debugLogArea.setText("");
+        bindToClientProject();
+        lastSyncedHistorySize = 0;
+        lastFirstHistoryEntry = null;
+        chatArea.setText("");
+        resetDefaultParagraphAlignment();
+        if (apiClient.claimSharedHistoryLoad(boundEpoch)) {
+            loadChatHistory();
+        }
+        syncChatAreaFromSharedHistory();
     }
     
     /**
@@ -111,10 +195,8 @@ public class ChatPanel extends JPanel {
             apiClient.setApiKey(analyzerTab.getApiKey());
             apiClient.setModel(analyzerTab.getModel());
             apiClient.setEnableSearch(analyzerTab.isEnableSearch());
-            // 与主标签页共享同一工作区目录与 Skills 配置：
-            // HarnessAgent 的持久记忆（MEMORY.md 等）与技能均落盘到该目录，
-            // 使侧栏 Agent 与主动/被动模式共享对项目的理解（磁盘层记忆联动）
-            apiClient.setWorkplaceDirectoryPath(analyzerTab.getWorkplaceDirectoryPath());
+            // 工作区由项目绑定（bindProject）决定；不要在这里推 workplace——
+            // 旧实现会把设置页里尚未保存的输入框值推成全局工作区。
             apiClient.setEnableSkills(analyzerTab.isEnableSkills());
             apiClient.setSkillsDirectoryPath(analyzerTab.getSkillsDirectoryPath());
         } else {
@@ -165,7 +247,7 @@ public class ChatPanel extends JPanel {
         JPanel topPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
 
         newSessionButton = new JButton("＋ 新会话");
-        newSessionButton.setToolTipText("新开一个会话：销毁当前 Agent 会话与记忆，从头开始（当前聊天记录会清空）");
+        newSessionButton.setToolTipText("新开一个会话：换新的会话 id 从头开始（当前聊天记录会清空；长期记忆保留）");
         newSessionButton.addActionListener(e -> newSession());
         UIStyles.styleSecondary(newSessionButton);
 
@@ -300,6 +382,16 @@ public class ChatPanel extends JPanel {
     }
 
     private void debugLog(String timestamp, String message) {
+        debugLog(timestamp, message, message);
+    }
+
+    /**
+     * @param panelText  写进本面板调试区的全文（只在本机 UI 可见）
+     * @param outputText 写进 Burp Output 的摘要：只允许事件类型/工具名/长度，
+     *                   绝不能含参数、思考、报文（常带 Cookie/Authorization，Output 会被导出/共享）
+     */
+    private void debugLog(String timestamp, String panelText, String outputText) {
+        String message = panelText;
         if (debugEnabled) {
             String logMessage = "[" + timestamp + "] " + message + "\n";
 
@@ -315,8 +407,9 @@ public class ChatPanel extends JPanel {
                 debugLogArea.append(logMessage);
                 debugLogArea.setCaretPosition(debugLogArea.getDocument().getLength());
             });
-            // 仅调试模式开启时输出到 Burp 日志，避免每次请求都把完整上下文明文刷进 Output
-            api.logging().logToOutput("[AI助手-Debug] " + message);
+            if (outputText != null && !outputText.isEmpty()) {
+                api.logging().logToOutput("[AI助手-Debug] " + outputText);
+            }
         }
     }
     
@@ -359,19 +452,21 @@ public class ChatPanel extends JPanel {
                 flushThinking();
                 String args = parts.length > 2 ? parts[2] : "";
                 debugLog(timestamp, "调用工具: " + detail
-                        + (args.isBlank() ? "" : "  参数: " + abbreviateForLog(args)));
+                        + (args.isBlank() ? "" : "  参数: " + abbreviateForLog(args)),
+                        "调用工具: " + detail + (args.isBlank() ? "" : "（参数 " + args.length() + " 字符）"));
             }
             case "TOOL_END" -> {
                 flushThinking();
                 boolean failed = parts.length > 3 && Boolean.parseBoolean(parts[3]);
-                debugLog(timestamp, (failed ? "工具失败: " : "工具完成: ") + detail);
+                debugLog(timestamp, (failed ? "工具失败: " : "工具完成: ") + detail,
+                        (failed ? "工具失败: " : "工具完成: ") + detail);
             }
             case "TOOL_OUTPUT" -> {
                 // 输出全文只进主动面板的工具行折叠区；侧栏日志不刷（会淹掉正常事件）
             }
             default -> {
                 flushThinking();
-                debugLog(timestamp, detail);
+                debugLog(timestamp, detail, "事件 " + type + "（" + (detail == null ? 0 : detail.length()) + " 字符）");
             }
         }
     }
@@ -410,13 +505,9 @@ public class ChatPanel extends JPanel {
             // 节流期间最后一次增量可能还没画出来，这里补一次
             renderThinkingLine(java.time.LocalDateTime.now().format(
                     java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss")));
-            String compact = currentThinking.toString().replaceAll("\\s+", " ").trim();
-            if (debugEnabled && !compact.isEmpty()) {
-                // 只写摘要：完整推理可能数万字符，刷进 Burp Output 会拖慢整个 UI
-                if (compact.length() > 2000) {
-                    compact = compact.substring(0, 2000) + "...";
-                }
-                api.logging().logToOutput("[AI助手-Debug] 🧠 思考: " + compact);
+            if (debugEnabled) {
+                // Burp Output 只记长度：思考内容可能复述报文/凭据，全文只在本面板调试区显示
+                api.logging().logToOutput("[AI助手-Debug] 思考 " + currentThinking.length() + " 字符");
             }
         }
         currentThinking.setLength(0);
@@ -474,6 +565,7 @@ public class ChatPanel extends JPanel {
             }
         }
         
+        final long runEpoch = boundEpoch;
         currentWorker = new SwingWorker<Void, String>() {
             private StringBuilder fullResponse = new StringBuilder();
             private int aiMessageStartPos = -1; // 记录AI消息开始位置
@@ -517,10 +609,11 @@ public class ChatPanel extends JPanel {
                     updateApiConfig();
                     
                     debugLog("开始调用AI API");
-                    debugLog("用户消息: " + finalMessage);
+                    // 只记长度：上下文含完整报文（Cookie/Authorization），不能写进 Burp Output
+                    debugLog("用户消息长度: " + finalMessage.length() + " 字符");
                     debugLog("API URL: " + apiClient.getApiUrl());
                     debugLog("API Key: " + (apiClient.getApiKey().isEmpty() ? "未设置" : "已设置"));
-                    debugLog("上下文:\n" + contextBuilder.toString());
+                    debugLog("上下文长度: " + contextBuilder.length() + " 字符");
                     
                     // 先在UI中添加AI助手前缀（只添加一次），必须同步完成，避免首批 chunk 早于 startPos。
                     SwingUtilities.invokeAndWait(() -> {
@@ -616,10 +709,10 @@ public class ChatPanel extends JPanel {
             protected void done() {
                 try {
                     get(); // 检查是否有异常
-                    if (runId != streamRunId) return;
+                    // 迟到的 done（切过项目/会话）不得写进新项目的历史
+                    if (runId != streamRunId || runEpoch != apiClient.projectEpoch()) return;
                     api.logging().logToOutput("[ChatPanel] SwingWorker done()被调用");
                     api.logging().logToOutput("[ChatPanel] fullResponse最终长度: " + fullResponse.length());
-                    api.logging().logToOutput("[ChatPanel] fullResponse最终内容: " + (fullResponse.length() > 500 ? fullResponse.substring(0, 500) + "..." : fullResponse.toString()));
                     
                     if (!isCancelled()) {
                         addToSharedHistory("AI助手", fullResponse.toString(), false);
@@ -765,6 +858,7 @@ public class ChatPanel extends JPanel {
     }
 
     private void debouncedSave() {
+        saveDirty = true;
         if (saveDebouncerTimer != null) {
             saveDebouncerTimer.restart();
         } else {
@@ -1034,6 +1128,17 @@ public class ChatPanel extends JPanel {
     // ========== 聊天历史持久化 ==========
     
     private static final String CHAT_HISTORY_FILENAME = ".burp_ai_chat_history.dat";
+    /**
+     * 历史文件反序列化白名单：项目目录可能被拷贝/共享，未过滤的 ObjectInputStream 等于任意对象反序列化。
+     * 只允许列表 + ChatMessage + String，并限制深度/数量/字节。
+     */
+    static final java.io.ObjectInputFilter HISTORY_FILTER = java.io.ObjectInputFilter.Config.createFilter(
+            "maxdepth=6;maxrefs=10000;maxbytes=67108864;maxarray=100000;"
+                    + "java.util.ArrayList;java.util.LinkedList;java.util.Arrays$ArrayList;"
+                    + "java.util.Collections$UnmodifiableRandomAccessList;java.util.Collections$UnmodifiableList;"
+                    + "java.util.Collections$UnmodifiableCollection;java.util.ImmutableCollections$ListN;"
+                    + "java.util.ImmutableCollections$List12;java.util.CollSer;"
+                    + "com.ai.analyzer.ui.ChatPanel$ChatMessage;java.lang.String;java.lang.Object;!*");
     private static final int MAX_PERSISTED_MESSAGES = 50;
     private static final int MAX_MESSAGE_PERSIST_LENGTH = 8000;
     /** 测试可指向临时文件，避免把断言用的消息写进用户真实聊天历史 */
@@ -1067,12 +1172,34 @@ public class ChatPanel extends JPanel {
         return new File(System.getProperty("user.home"), CHAT_HISTORY_FILENAME);
     }
 
-    /** 构造时解析一次，之后不再受系统属性变化影响（尤其是延迟保存定时器）。 */
-    private final File chatHistoryFile = resolveChatHistoryFile();
-    
+    /** 未绑定项目/默认项目的历史文件：构造时解析一次，之后不再受系统属性变化影响（尤其是延迟保存定时器）。 */
+    private final File defaultChatHistoryFile = resolveChatHistoryFile();
+    /** 当前项目的历史文件（随项目切换） */
+    private volatile File chatHistoryFile = defaultChatHistoryFile;
+    private final Object historyIoLock = new Object();
+
     private void saveChatHistory() {
         try {
+            // 先取快照、后比对 epoch：bindProject 先递增 epoch 再清共享历史，
+            // 所以 epoch 未变时拿到的快照一定是本项目的内容
             java.util.List<Object[]> snapshot = apiClient.getSharedChatUiHistorySnapshot();
+            final File target;
+            final com.ai.analyzer.project.ProjectContext owner;
+            synchronized (historyIoLock) {
+                if (apiClient.projectEpoch() != boundEpoch) return;
+                target = getChatHistoryFile();
+                owner = boundProject;
+            }
+            saveDirty = false;
+            if (owner != null && owner.isClosed()) return; // 项目已删除：不在回收站里重建文件
+            saveChatHistoryTo(target, snapshot);
+        } catch (Exception e) {
+            api.logging().logToError("[ChatPanel] 保存聊天历史失败: " + e.getMessage());
+        }
+    }
+
+    private void saveChatHistoryTo(File target, java.util.List<Object[]> snapshot) {
+        try {
             List<ChatMessage> toSave = new ArrayList<>();
             for (Object[] entry : snapshot) {
                 String sender = (String) entry[0];
@@ -1089,9 +1216,15 @@ public class ChatPanel extends JPanel {
             if (toSave.size() > MAX_PERSISTED_MESSAGES) {
                 toSave = new ArrayList<>(toSave.subList(toSave.size() - MAX_PERSISTED_MESSAGES, toSave.size()));
             }
-            try (ObjectOutputStream oos = new ObjectOutputStream(new FileOutputStream(getChatHistoryFile()))) {
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            // 先写临时文件再替换，崩溃时不留半截文件
+            File tmp = new File(target.getPath() + ".tmp");
+            try (ObjectOutputStream oos = new ObjectOutputStream(new FileOutputStream(tmp))) {
                 oos.writeObject(toSave);
             }
+            java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         } catch (Exception e) {
             api.logging().logToError("[ChatPanel] 保存聊天历史失败: " + e.getMessage());
         }
@@ -1103,32 +1236,25 @@ public class ChatPanel extends JPanel {
         if (!historyFile.exists()) return;
         
         try (ObjectInputStream ois = new ObjectInputStream(new FileInputStream(historyFile))) {
+            ois.setObjectInputFilter(HISTORY_FILTER);
             List<ChatMessage> loaded = (List<ChatMessage>) ois.readObject();
             if (loaded != null && !loaded.isEmpty()) {
+                List<Object[]> entries = new ArrayList<>();
                 for (ChatMessage msg : loaded) {
                     if (isTestHistoryArtifact(msg.getContent())) {
                         continue;
                     }
                     boolean isUser = "user".equals(msg.getRole());
                     String sender = isUser ? "你" : ("assistant".equals(msg.getRole()) ? "AI助手" : "系统");
-                    apiClient.addChatUiEntryDirect(new Object[]{sender, msg.getContent(), isUser});
-                    if (isUser) {
-                        appendToChat("你", msg.getContent(), true);
-                    } else if ("assistant".equals(msg.getRole())) {
-                        appendMarkdownToChat("AI助手", msg.getContent());
-                    } else {
-                        appendToChat("系统", msg.getContent(), false);
-                    }
+                    entries.add(new Object[]{sender, msg.getContent(), isUser});
                 }
-                lastSyncedHistorySize = apiClient.getSharedChatUiHistorySize();
-                lastFirstHistoryEntry = lastSyncedHistorySize > 0
-                        ? apiClient.getSharedChatUiHistoryEntry(0) : null;
-                resetDefaultParagraphAlignment();
+                // 只写共享历史（并通知其它面板），渲染统一走 syncChatAreaFromSharedHistory
+                apiClient.addChatUiEntriesIfEpoch(entries, boundEpoch);
                 api.logging().logToOutput("[ChatPanel] 已恢复 " + loaded.size() + " 条聊天历史");
             }
         } catch (Exception e) {
-            api.logging().logToError("[ChatPanel] 加载聊天历史失败（可能格式变更），已忽略: " + e.getMessage());
-            historyFile.delete();
+            api.logging().logToError("[ChatPanel] 加载聊天历史失败（可能格式变更），已隔离: " + e.getMessage());
+            com.ai.analyzer.project.JsonFiles.quarantine(historyFile.toPath());
         }
     }
 

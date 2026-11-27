@@ -14,13 +14,17 @@
 - 每次 UI 改动后至少跑：流式输出可见性、工具行显示、新会话/停止/清空、
   Loop→organizer 链路、端到端带工具调用的分析。
 - 单元测试（mvn test）是必要但不充分条件；UI 实测是充分条件。
+- **测试绝不能碰真实用户数据**：代码会读写 `~/.burp_ai_analyzer_settings`、`~/.agentscope/state`、
+  `~/ai-analyzer-logs` 以及设置里指向的真实工作区。pom 的 surefire `argLine` 已把 `user.home` 与
+  `agentscope.state.home` 指到 `target/test-home`；用 `-DargLine=...` 覆盖不会生效（argLine 是写死的）。
+  自己写的探针/冒烟程序同样必须带 `-Duser.home=<临时目录> -Dagentscope.state.home=<临时目录>`。
 - 探针日志：`~/ai-analyzer-logs/plugin-YYYYMMDD.log`（磁盘镜像，可直接读）。
 
 ## Build & test
 
 ```powershell
 mvn clean package           # full build + tests
-mvn test                    # 412 tests, ~2 min
+mvn test                    # 634 tests, ~3 min（surefire 把 user.home 指到 target/test-home）
 ```
 
 Requires JDK 21 + `--enable-preview` (Maven config handles this).
@@ -126,8 +130,9 @@ lock and consumers:
   (read+write, user decision 2026-11-17: the active agent should record findings into the graph while
   testing; the organizer still merges/dedups at round end — canonical keys make double writes idempotent).
   `AgentApiClient.analyzeRequestStream` no longer calls
-  `recordActiveAnalysisFact`; it records a `CompletedRun` handoff (method/url/prompt/response) and a
-  run history entry instead. State lives in `<workspace>/.agents/active` with memory hooks disabled.
+  `recordActiveAnalysisFact`; it records a `CompletedRun` handoff (method/url/prompt/response + `RunTranscript`, see “Loop handoff” below) and a
+  run history entry instead. Memory hooks disabled; its transcript lives in `<workspace>/.agents/active`,
+  but the model context itself is in the AgentScope state store (see “Projects” below).
 - **ORGANIZER** (`AIAnalyzerTab.organizerClient`): independent context, state in
   `<workspace>/.agents/organizer`, memory disabled. Registers full `GraphTool` + `OrganizerTool`
   (`organizer_send_to_repeater`, `organizer_save_script`, `organizer_finish`) and a dedicated
@@ -171,16 +176,37 @@ at the start of every new chat so a raced enqueue can never leak into a later tu
 assistant tool_calls, and the tool results — the full current-session context, not just the last
 turn; different sessionIds are fully isolated (ACTIVE vs ORGANIZER never see each other's history);
 every historical assistant message with `tool_calls` must carry `reasoning_content` (DeepSeek
-protocol). ACTIVE/ORGANIZER additionally disable memory hooks and tools, so their context lives only
-in the in-memory session — a runtime rebuild (settings change mid-loop) intentionally loses it.
+protocol). ACTIVE/ORGANIZER additionally disable memory hooks and tools. **Correction (verified
+2026-11-26 with javap/probes)**: session context is NOT in memory only — `HarnessAgent.Builder.build`
+always creates a `JsonFileAgentStateStore`, `disableSessionPersistence()` does not affect it, and every
+call reloads `<stateHome>/<agentName>/<user.name>/<sid>/agent_state.json`. Context survives runtime
+rebuilds and restarts; whether a session can be resumed depends only on remembering its sid.
 
 **Auto-loop guards (unlimited rounds must not blow up)**: `OrganizerCoordinator` refuses to continue
 when the shared token budget is exhausted, when the instruction repeats, or when the reported gaps
-repeat (no-progress); it resets the organizer session every 10 rounds; it keeps only the latest
+repeat (no-progress); it no longer resets the organizer session (see “Loop handoff”); it keeps only the latest
 pending `CompletedRun` when organizing is already in flight. `ActiveAnalysisPanel` clears
 `lastCompletedRun` when a run starts so a cancelled/failed run can never re-trigger the organizer
 with a stale handoff. Active UI shows 阶段/轮次/自动继续 plus a timeline that includes organizer tool
 calls and decisions.
+
+**Loop handoff & organizer context (2026-11-28)**:
+- The handoff used to be only the active agent's final text truncated to 20k — every tool call, request,
+  response and failed attempt was lost. `AgentApiClient` (ACTIVE) now records a `RunTranscript` from the
+  runtime events (TEXT_DELTA / TOOL_START / TOOL_END with full args and output; the empty-args TOOL_START
+  that precedes the full one is merged; TOOL_END pairs FIFO by tool name). `OrganizerCoordinator` writes
+  the full transcript to `<project dataDir>/handoffs/<ts>-r<round>-<sid8>.md` (newest 300 kept) and puts a
+  code-generated digest into the prompt: one line per tool call (never omitted; preview width scales with
+  call count), compressed intermediate text, full conclusion segment. The organizer reads details with
+  `organizer_read_handoff(start_line, max_lines, grep, file)` — only files in that handoffs dir, by bare
+  name; long single-line outputs are shown as windows around the match.
+- The every-10-rounds `startNewSession()` is gone. Organizer context length is left to Harness
+  compaction with an organizer-specific `COMPACTION_SUMMARY_PROMPT` (sections: target/scope, confirmed,
+  ruled out, open, graph writes, next step; must contain `{messages}`), wired via
+  `AgentScopeAgentRuntime.Builder.compactionSummaryPrompt`. Cross-round hard state lives in a code-owned
+  `LoopLedger` rendered into every prompt (last 8 rounds in full, older ones one line, >60 rounds only a
+  count), so compaction can never lose which instructions were already issued. Covered by
+  `OrganizerLoopContextTest`.
 
 MCP connections are shared per endpoint with reference counting (`AgentScopeMcpManager.acquireSharedClient`/
 `releaseSharedClient`), because each `HarnessAgent.close()` calls `Toolkit.closeMcpClients()` and
@@ -234,8 +260,37 @@ fan out via snapshot.
 泄漏，`SessionSwitchContextTest` 验证来回切换语义）。旧 `analysis-runs.json` 在首次
 加载时按「相邻 run 间隔 <60min 归同会话」迁移成 sessions.json，原文件改名 .bak。
 `ActiveAnalysisPanel` 的下拉（替换原 run 历史下拉）可切换/删除会话，「＋ 会话」新开；
-新会话不再销毁旧会话状态，只是换 id。`beginTrackedSession` 建会话记录并与
-currentSessionId 同步。`AnalysisRunStore` 仍在（被动侧与既有测试依赖），但主动 UI 不再读它。
+「＋ 会话」只换 id（旧实现会 resetSession 整目录删除 `.agents/active`，所有会话转录随之丢失——已修）；
+删除会话时 `deleteSessionState(sid)` 按 (user.name, sid) 删除状态。开跑前 `ensureTrackedSession`
+登记当前 id（旧实现跑完才换新 id，导致第 2 轮看不到第 1 轮）。清理「Agent 记忆」用
+`purgeAgentMemory()`（取消流 + resetSession + 丢弃运行时 + 新 id）。`AnalysisRunStore` 只作为
+迁移读取的类型保留。
+
+## Projects (按项目管理，2026-11-26)
+
+- `project/ProjectManager`：项目增删改与切换。默认项目的数据目录 **就是工作区根**（升级前的数据原地可用，
+  零搬迁）；新项目在 `<工作区>/projects/<id>/`；元数据 `projects/<id>/project.json`、`state.json`
+  （各角色上次的 sid），`projects/last-project.json`；删除移入 `projects/.trash/`。
+- `project/ProjectContext`：一个打开的项目 = `GraphStore` + `SessionStore` + `AgentDigestStore` + 目录
+  （`dataDir`/`agentWorkspace`/`cacheDir`/`artifactsDir`/`agentStateHome`/`chatHistoryFile`）。
+  **规则：任务开始时取一次 context 并一直使用**（流量入队、分析、整理轮、UI 弹窗）。切换项目不关闭旧
+  context，迟到写入落回原项目；删除项目后 context 关闭，写入丢弃且绝不重建目录。
+- `GraphStore`/`SessionStore`/`AgentDigestStore` 已**去单例**（没有 `getInstance()`），漏改会编译失败。
+  `GraphStore.close()` 是终态（`GraphClosedException`）；「清理缓存」用 `releaseFile()`。
+- 非默认项目的 AgentScope 状态目录是 `<项目>/.agent-state/<agentName>`（`Builder.stateStoreDir`）；
+  默认项目保持 `~/.agentscope/state`，旧会话可续聊。**不要放进 `.agents/<role>`**（purge 会整目录删除）。
+- `AgentApiClient.bindProject(ctx)`：取消在途流、丢弃运行时、恢复该项目该角色上次的 sid、换订阅、
+  bump `projectEpoch`；SIDEBAR 还清共享聊天历史。系统提示词附加项目块（名称/说明/目标范围，范围外禁止
+  主动发请求）。被动侧 `PassiveScanApiClient` 每个项目一个 `ReActAgentRuntime`。
+- 被动扫描：`ScanResult`/会话批次在入队时捕获项目；去重键、seenEndpoints、批次 key 都带项目 id；
+  项目设了目标范围时范围外流量不入图也不扫描；结果表只显示当前项目，「清空」只清当前项目。
+- 切换流程（`AIAnalyzerTab.switchProject`）：停主动/整理/侧栏 → 后台限时等待收尾 → `switchTo` →
+  三个客户端 `bindProject` → EDT 上 `ActiveAnalysisPanel.resetForProject()` 与重建被动表。被动扫描不停。
+- 工作区根只在回车/失焦/浏览/加载设置时生效（旧实现逐键推送，半截路径会换库并销毁运行时）。
+  `AIAnalyzerTab` 在设置加载后才绑定客户端，未确定根之前不得读写回落目录。
+- `AIExtension` 把当前项目 id 存进 Burp 项目文件（`extensionData` 的 `ai-analyzer.projectId`）：
+  打开哪个 .burp 回到对应项目；没绑定过的落盘 Burp 项目回到默认项目；临时项目沿用上次项目。
+- 已删除 8.3 短路径转换（`normalizePath`）：它用 UTF-8 解码 GBK 输出，含空格的中文路径会被改坏。
 
 ## AssistantBlock interleaved layout (文本/工具交错)
 

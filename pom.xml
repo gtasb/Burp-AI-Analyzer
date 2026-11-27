@@ -222,10 +222,14 @@
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.5.6</version>
                 <configuration>
-                    <argLine>--enable-preview</argLine>
+                    <!-- 必须隔离用户目录：代码会读写 ~/.burp_ai_analyzer_settings、~/.agentscope/state、
+                         ~/ai-analyzer-logs 以及设置里指向的真实工作区，不隔离则跑测试会污染真实数据。 -->
+                    <argLine>--enable-preview -Duser.home="${project.build.directory}/test-home" -Dagentscope.state.home="${project.build.directory}/test-home/agentscope-state"</argLine>
                     <!-- 本地 mock MCP 端到端用例存在时序抖动（整套跑偶发 30s 初始化超时，
                          单跑稳定）；只对失败用例重跑一次，真实失败仍会连续失败。 -->
                     <rerunFailingTestsCount>1</rerunFailingTestsCount>
+                    <!-- 联网/真实端点的用例默认不跑，用 -Dgroups=integration 显式开启 -->
+                    <excludedGroups>integration</excludedGroups>
                 </configuration>
             </plugin>
             <plugin>

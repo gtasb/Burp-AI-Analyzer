@@ -31,7 +31,10 @@ public class GraphNodeDialog extends JDialog {
             EdgeType.USES_TECHNOLOGY, EdgeType.SAME_MODULE
     };
 
+    private final GraphStore store;
     private final String rootId;
+    private final JButton okButton = new JButton("创建");
+    private final JButton cancelButton = new JButton("取消");
     private final JComboBox<NodeType> typeCombo = new JComboBox<>(CREATABLE);
     private final JTextField nameField = new JTextField(32);
     private final JComboBox<NodeChoice> parentCombo = new JComboBox<>();
@@ -41,8 +44,14 @@ public class GraphNodeDialog extends JDialog {
     private final JLabel hint = new JLabel(" ");
     private Node created;
 
-    public GraphNodeDialog(Window owner, String rootId, Node selected, Map<Long, Node> nodes) {
-        super(owner, "新增节点", ModalityType.APPLICATION_MODAL);
+    /**
+     * @param store       打开弹窗时画布数据所属的项目图谱；创建总是写回它，弹窗期间切换项目也不会写到新项目
+     * @param projectName 用于标题提示
+     */
+    public GraphNodeDialog(Window owner, GraphStore store, String projectName, String rootId,
+                           Node selected, Map<Long, Node> nodes) {
+        super(owner, "新增节点 - " + (projectName == null ? "" : projectName), ModalityType.APPLICATION_MODAL);
+        this.store = java.util.Objects.requireNonNull(store, "store");
         this.rootId = rootId;
 
         parentCombo.addItem(new NodeChoice(null, "（不挂载，仅挂在站点下）"));
@@ -93,10 +102,10 @@ public class GraphNodeDialog extends JDialog {
         form.add(hint, c);
 
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 8));
-        JButton ok = new JButton("创建");
+        JButton ok = okButton;
         UIStyles.stylePrimary(ok);
         ok.addActionListener(e -> createNode());
-        JButton cancel = new JButton("取消");
+        JButton cancel = cancelButton;
         UIStyles.styleSecondary(cancel);
         cancel.addActionListener(e -> dispose());
         buttons.add(cancel);
@@ -138,18 +147,40 @@ public class GraphNodeDialog extends JDialog {
     private void createNode() {
         NodeType type = (NodeType) typeCombo.getSelectedItem();
         NodeChoice parent = (NodeChoice) parentCombo.getSelectedItem();
-        try {
-            created = GraphStore.getInstance().addHumanNode(rootId, type,
-                    nameField.getText(),
-                    parent == null || parent.node() == null ? 0 : parent.node().id(),
-                    (EdgeType) relationCombo.getSelectedItem(),
-                    verifiedBox.isSelected(),
-                    noteArea.getText());
-            dispose();
-        } catch (Exception ex) {
-            JOptionPane.showMessageDialog(this, "创建失败: " + ex.getMessage(),
-                    "新增节点", JOptionPane.ERROR_MESSAGE);
-        }
+        String name = nameField.getText();
+        long parentId = parent == null || parent.node() == null ? 0 : parent.node().id();
+        EdgeType relation = (EdgeType) relationCombo.getSelectedItem();
+        boolean verified = verifiedBox.isSelected();
+        String note = noteArea.getText();
+        setBusy(true);
+        // SQLite 写入放到后台；写入期间禁止关闭，避免结果无人接收
+        new SwingWorker<Node, Void>() {
+            @Override
+            protected Node doInBackground() {
+                return store.addHumanNode(rootId, type, name, parentId, relation, verified, note);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    created = get();
+                    dispose();
+                } catch (Exception ex) {
+                    setBusy(false);
+                    Throwable t = ex.getCause() != null ? ex.getCause() : ex;
+                    JOptionPane.showMessageDialog(GraphNodeDialog.this, "创建失败: " + t.getMessage(),
+                            "新增节点", JOptionPane.ERROR_MESSAGE);
+                }
+            }
+        }.execute();
+    }
+
+    private void setBusy(boolean busy) {
+        okButton.setEnabled(!busy);
+        cancelButton.setEnabled(!busy);
+        setDefaultCloseOperation(busy ? DO_NOTHING_ON_CLOSE : DISPOSE_ON_CLOSE);
+        hint.setText(busy ? "写入中…" : " ");
+        if (!busy) updateHint();
     }
 
     /** 返回新建的节点；取消时为 null。 */

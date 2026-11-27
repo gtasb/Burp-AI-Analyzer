@@ -112,20 +112,47 @@ public final class ModelListFetcher {
         String endpoint = endpoint(provider, apiUrl);
         HttpClient client = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
-                .followRedirects(HttpClient.Redirect.NORMAL)
+                // 不自动跟随：重定向会把 Authorization / x-api-key 原样带到别的主机
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
-        HttpRequest.Builder rb = HttpRequest.newBuilder()
-                .uri(URI.create(endpoint))
-                .timeout(Duration.ofSeconds(15))
-                .GET();
-        headers(provider, apiUrl, effectiveKey).forEach(rb::header);
-
-        HttpResponse<String> resp = client.send(rb.build(), HttpResponse.BodyHandlers.ofString());
+        URI uri = URI.create(endpoint);
+        HttpResponse<String> resp = null;
+        for (int hop = 0; hop <= 3; hop++) {
+            HttpRequest.Builder rb = HttpRequest.newBuilder()
+                    .uri(uri)
+                    .timeout(Duration.ofSeconds(15))
+                    .GET();
+            headers(provider, apiUrl, effectiveKey).forEach(rb::header);
+            resp = client.send(rb.build(), HttpResponse.BodyHandlers.ofString());
+            int code = resp.statusCode();
+            if (code < 300 || code >= 400 || hop == 3) break;
+            String location = resp.headers().firstValue("Location").orElse(null);
+            if (location == null) break;
+            URI next = uri.resolve(location);
+            if (!sameOrigin(uri, next)) {
+                throw new IOException("模型列表接口重定向到其他主机（" + next.getHost()
+                        + "），为避免泄露 API Key 未跟随；请直接填写该地址");
+            }
+            uri = next;
+        }
         if (resp.statusCode() != 200) {
             throw new IOException("模型列表接口 HTTP " + resp.statusCode() + " @ " + endpoint
                     + "；响应: " + truncate(resp.body(), 500));
         }
         return parseModels(resp.body());
+    }
+
+    /** 同主机、同端口，且不从 https 降级为 http。 */
+    static boolean sameOrigin(URI from, URI to) {
+        if (to.getHost() == null || from.getHost() == null) return false;
+        if (!from.getHost().equalsIgnoreCase(to.getHost())) return false;
+        if ("https".equalsIgnoreCase(from.getScheme()) && !"https".equalsIgnoreCase(to.getScheme())) return false;
+        return portOf(from) == portOf(to);
+    }
+
+    private static int portOf(URI u) {
+        if (u.getPort() != -1) return u.getPort();
+        return "https".equalsIgnoreCase(u.getScheme()) ? 443 : 80;
     }
 
     /** 兼容 {data:[{id}]}（OpenAI/Anthropic）与 {models:[{name|id}]}（部分网关）。 */

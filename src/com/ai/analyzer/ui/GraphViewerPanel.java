@@ -6,6 +6,8 @@ import com.ai.analyzer.graph.GraphTypes.EdgeType;
 import com.ai.analyzer.graph.GraphTypes.FactStatus;
 import com.ai.analyzer.graph.GraphTypes.Node;
 import com.ai.analyzer.graph.GraphTypes.NodeType;
+import com.ai.analyzer.project.ProjectContext;
+import com.ai.analyzer.project.ProjectManager;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
@@ -49,12 +51,20 @@ public class GraphViewerPanel extends JPanel {
 
     private final JComboBox<String> rootCombo = new JComboBox<>();
     private final JLabel statusLabel = new JLabel("就绪");
+    private final JLabel projectLabel = new JLabel(" ");
     private final GraphCanvas canvas;
     private final GraphSidebarPanel sidebar;
+    private final ProjectManager projects;
+    private final java.util.function.Consumer<ProjectManager.Change> projectListener;
+    /** 面板当前展示的项目（仅 EDT 读写）；所有加载/写入都从这里捕获 store，切项目后旧结果按 generation 丢弃。 */
+    private ProjectContext shown;
     private boolean updatingRoots;
     private int loadGeneration;
+    private int rootsGeneration;
+    private boolean disposed;
 
-    public GraphViewerPanel() {
+    public GraphViewerPanel(ProjectManager projects) {
+        this.projects = java.util.Objects.requireNonNull(projects, "projects");
         this.canvas = new GraphCanvas();
         this.sidebar = new GraphSidebarPanel(this::refreshCurrent);
 
@@ -88,14 +98,20 @@ public class GraphViewerPanel extends JPanel {
             if (sel != null) loadGraph(sel.toString());
         });
 
-        JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
-        top.add(new JLabel("站点:"));
-        top.add(rootCombo);
-        top.add(refreshButton);
-        top.add(exportButton);
-        top.add(addNodeButton);
-        top.add(relayoutButton);
-        top.add(statusLabel);
+        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
+        JPanel top = new JPanel(new BorderLayout(0, 2));
+        projectLabel.putClientProperty("html.disable", Boolean.TRUE);
+        UIStyles.setFont(projectLabel, 13f, Font.BOLD);
+        projectLabel.setBorder(BorderFactory.createEmptyBorder(0, 8, 0, 0));
+        top.add(projectLabel, BorderLayout.NORTH);
+        top.add(toolbar, BorderLayout.CENTER);
+        toolbar.add(new JLabel("站点:"));
+        toolbar.add(rootCombo);
+        toolbar.add(refreshButton);
+        toolbar.add(exportButton);
+        toolbar.add(addNodeButton);
+        toolbar.add(relayoutButton);
+        toolbar.add(statusLabel);
 
         canvas.onNodeSelected = node -> {
             sidebar.showNode(node);
@@ -122,6 +138,64 @@ public class GraphViewerPanel extends JPanel {
                 refreshRoots();
             }
         });
+
+        // 先注册监听再取 current：两者之间发生的切换也会被 SWITCHED 补上
+        this.projectListener = change -> {
+            if (change == ProjectManager.Change.SWITCHED) {
+                // 监听在切换方线程上同步触发：先把未保存的笔记写回原项目（旧库此刻仍可用），再到 EDT 清空并重载
+                sidebar.flushDraft();
+                SwingUtilities.invokeLater(this::onProjectSwitched);
+            } else {
+                SwingUtilities.invokeLater(this::updateProjectLabel);
+            }
+        };
+        projects.addListener(projectListener);
+        this.shown = projects.current();
+        updateProjectLabel();
+    }
+
+    /** 移除项目监听，并把未保存的笔记写回原项目。面板被移除或插件卸载时调用（须先于项目关闭）。 */
+    public void dispose() {
+        if (disposed) return;
+        disposed = true;
+        projects.removeListener(projectListener);
+        sidebar.flushDraft();
+        sidebar.dispose();
+        ++loadGeneration;
+        ++rootsGeneration;
+    }
+
+    /** 当前展示的项目上下文（测试/诊断用）。 */
+    ProjectContext shownProject() {
+        return shown;
+    }
+
+    private void updateProjectLabel() {
+        ProjectContext ctx = shown;
+        String name = ctx == null ? "" : ctx.project().name();
+        String display = name.length() > 40 ? name.substring(0, 39) + "…" : name;
+        projectLabel.setText("项目: " + display);
+        projectLabel.setToolTipText(ctx == null ? null : "项目: " + name + "  ·  " + ctx.graph().dbFile());
+    }
+
+    /** EDT：切换项目后清空全部旧状态并加载新项目；旧项目的迟到结果由 generation 丢弃。 */
+    private void onProjectSwitched() {
+        if (disposed) return;
+        sidebar.flushDraft(); // 切换线程与这里之间又输入的内容
+        ++loadGeneration;
+        ++rootsGeneration;
+        shown = projects.current();
+        updatingRoots = true;
+        try {
+            rootCombo.removeAllItems();
+        } finally {
+            updatingRoots = false;
+        }
+        canvas.showEmpty("加载中…");
+        sidebar.setData(null);
+        updateProjectLabel();
+        // 不可见时不读库：插件启动时项目根尚未确定，提前读会在回落目录里建出空库；显示时由 HierarchyListener 加载
+        if (isShowing()) refreshRoots();
     }
 
     private void refreshCurrent() {
@@ -132,31 +206,43 @@ public class GraphViewerPanel extends JPanel {
     }
 
     private void openAddNodeDialog() {
-        String rootId = canvas.data == null ? null : canvas.data.rootId();
+        GraphData data = canvas.data;
+        String rootId = data == null ? null : data.rootId();
         if (rootId == null || rootId.isBlank()) {
             statusLabel.setText("请先选择一个站点");
             return;
         }
-        GraphNodeDialog dialog = new GraphNodeDialog(SwingUtilities.getWindowAncestor(this), rootId,
-                canvas.selected, canvas.nodeById);
+        // 弹窗写回打开时捕获的 store：弹窗期间切了项目也不会写到新项目
+        GraphNodeDialog dialog = new GraphNodeDialog(SwingUtilities.getWindowAncestor(this), data.store(),
+                data.projectName(), rootId, canvas.selected, canvas.nodeById);
         dialog.setVisible(true);
         Node created = dialog.createdNode();
         if (created != null) {
-            statusLabel.setText("已新增节点: " + created.name());
-            loadGraph(rootId, created.id());
+            if (shown != null && shown.graph() == data.store()) {
+                statusLabel.setText("已新增节点: " + created.name());
+                loadGraph(rootId, created.id());
+            } else {
+                statusLabel.setText("节点已写入原项目「" + data.projectName() + "」: " + created.name());
+            }
         }
     }
 
     private void refreshRoots() {
+        if (disposed || shown == null) return;
+        final int generation = ++rootsGeneration;
+        final ProjectContext ctx = shown;
+        final GraphStore store = ctx.graph();
         statusLabel.setText("加载站点…");
         new SwingWorker<List<String>, Void>() {
             @Override
             protected List<String> doInBackground() {
-                return GraphStore.getInstance().listRoots();
+                return store.listRoots();
             }
 
             @Override
             protected void done() {
+                // 旧项目/旧一轮的迟到结果直接丢弃
+                if (generation != rootsGeneration || ctx != shown || disposed) return;
                 try {
                     List<String> roots = get();
                     String previous = (String) rootCombo.getSelectedItem();
@@ -190,22 +276,24 @@ public class GraphViewerPanel extends JPanel {
     }
 
     private void loadGraph(String rootId, long selectNodeId) {
-        if (rootId == null || rootId.isBlank()) return;
+        if (rootId == null || rootId.isBlank() || disposed || shown == null) return;
         final int generation = ++loadGeneration;
+        final ProjectContext ctx = shown;
+        final GraphStore store = ctx.graph();
+        final String projectName = ctx.project().name();
         statusLabel.setText("加载 " + rootId + " …");
         new SwingWorker<GraphData, Void>() {
             @Override
             protected GraphData doInBackground() {
-                GraphStore store = GraphStore.getInstance();
                 List<Node> nodes = store.listNodes(rootId, MAX_NODES);
                 List<Edge> edges = store.listEdges(rootId, MAX_EDGES);
                 List<Node> notes = store.listNotes(rootId, 0);
-                return new GraphData(rootId, nodes, edges, notes);
+                return new GraphData(store, projectName, rootId, nodes, edges, notes);
             }
 
             @Override
             protected void done() {
-                if (generation != loadGeneration) return;
+                if (generation != loadGeneration || ctx != shown || disposed) return;
                 try {
                     GraphData data = get();
                     sidebar.setData(data);
@@ -237,13 +325,15 @@ public class GraphViewerPanel extends JPanel {
             return;
         }
         String host = data.rootId().replaceAll("^https?://", "").replaceAll("[^a-zA-Z0-9._-]+", "_");
+        // 先生成内容再弹文件框：保存框是模态的，期间切项目会让画布换成新项目的数据
+        String html = buildHtml(data);
         JFileChooser chooser = new JFileChooser();
         chooser.setSelectedFile(new File("asset-coverage-" + host + ".html"));
         if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
             return;
         }
         try {
-            Files.writeString(chooser.getSelectedFile().toPath(), buildHtml(data), StandardCharsets.UTF_8);
+            Files.writeString(chooser.getSelectedFile().toPath(), html, StandardCharsets.UTF_8);
             statusLabel.setText("已导出: " + chooser.getSelectedFile().getName());
         } catch (Exception e) {
             statusLabel.setText("导出失败: " + rootMessage(e));
@@ -584,7 +674,12 @@ public class GraphViewerPanel extends JPanel {
         return msg == null || msg.isBlank() ? cause.getClass().getSimpleName() : msg;
     }
 
-    static record GraphData(String rootId, List<Node> nodes, List<Edge> edges, List<Node> notes) {
+    /**
+     * 一次加载的快照。{@code store} 是加载时捕获的项目图谱：基于这份数据的写入（侧栏笔记、新增节点）
+     * 必须写回它，而不是当前项目——节点 id 在不同项目库里会重复。
+     */
+    static record GraphData(GraphStore store, String projectName, String rootId,
+                            List<Node> nodes, List<Edge> edges, List<Node> notes) {
     }
 
     // ================= Canvas =================
@@ -712,6 +807,12 @@ public class GraphViewerPanel extends JPanel {
             visibleNodes = List.of();
             visibleEdges = List.of();
             selected = null;
+            draggingNode = null;
+            nodeById = Map.of();
+            parentOf = Map.of();
+            childrenOf = Map.of();
+            coveredIds = Set.of();
+            expandedGroups.clear();
             noteCounts = Map.of();
             invalidateScreenCache();
             repaint();

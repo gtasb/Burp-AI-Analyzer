@@ -60,10 +60,8 @@ public final class LegacyNotebookImporter {
         }
         List<String> roots = rootsFor(domain, store);
         if (roots.isEmpty()) {
-            // 没有匹配 root：保留文件等真实流量出现后重试（下次 db() 打开会再次扫描）。
-            // 注意：不更新 importedLegacyBase 守卫语义 —— 守卫按“工作区”置位，
-            // 这里把文件保留即可，但守卫会阻止重试；因此这种情况要让守卫失效。
-            store.markLegacyImportRetry();
+            // 没有匹配 root：保留文件，下次插件启动（新的 GraphStore 实例首次开库）时再试。
+            // 每个实例最多尝试一次导入，避免每次懒重开都扫描目录。
             com.ai.analyzer.util.DebugContext.log("LegacyNotebookImporter", "deferred_no_root",
                     java.util.Map.of("domain", domain,
                             "entries", String.valueOf(entries.size())));

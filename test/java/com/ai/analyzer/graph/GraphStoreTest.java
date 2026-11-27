@@ -26,15 +26,13 @@ class GraphStoreTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        store = GraphStore.getInstance();
-        store.resetForTest();
         dir = Files.createTempDirectory("graph-store-test");
-        store.setWorkplaceDirectory(dir.toString());
+        store = new GraphStore(dir);
     }
 
     @AfterEach
     void tearDown() {
-        store.resetForTest();
+        store.close();
     }
 
     private HttpRequestResponse rr(String method, String url, String body,

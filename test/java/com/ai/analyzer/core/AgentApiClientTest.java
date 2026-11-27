@@ -5,19 +5,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
-import java.io.IOException;
 import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@DisplayName("AgentApiClient - path normalization")
+@DisplayName("AgentApiClient - 基础行为")
 class AgentApiClientTest {
 
     @Test
     @DisplayName("active agent no longer writes fact anchors; organizer tool does")
     void activeAnalysisLeavesFactAnchorToOrganizer(@TempDir Path tempDir) throws Exception {
-        com.ai.analyzer.graph.GraphStore store = com.ai.analyzer.graph.GraphStore.getInstance();
-        store.setWorkplaceDirectory(tempDir.toString());
+        com.ai.analyzer.graph.GraphStore store = new com.ai.analyzer.graph.GraphStore(tempDir);
         try {
             burp.api.montoya.http.message.HttpRequestResponse rr =
                     org.mockito.Mockito.mock(burp.api.montoya.http.message.HttpRequestResponse.class);
@@ -45,7 +43,7 @@ class AgentApiClientTest {
             assertThat(store.listEdges(root, 100))
                     .anyMatch(e -> e.relationType() == com.ai.analyzer.graph.GraphTypes.EdgeType.COVERS);
         } finally {
-            store.setWorkplaceDirectory("");
+            store.close();
         }
     }
 
@@ -64,41 +62,20 @@ class AgentApiClientTest {
     }
 
     @Test
-    @DisplayName("normalizePath should return empty for null input")
-    void normalizePath_null() {
-        assertThat(AgentApiClient.normalizePath(null)).isNull();
+    @DisplayName("normalizePath (8.3 短路径转换) 已删除：它会损坏中文路径且在 EDT 起 cmd")
+    void normalizePathRemoved() {
+        assertThat(java.util.Arrays.stream(AgentApiClient.class.getDeclaredMethods())
+                .map(java.lang.reflect.Method::getName))
+                .doesNotContain("normalizePath");
     }
 
     @Test
-    @DisplayName("normalizePath should return empty for empty input")
-    void normalizePath_empty() {
-        assertThat(AgentApiClient.normalizePath("")).isEmpty();
-    }
-
-    @Test
-    @DisplayName("normalizePath should return unchanged for path without spaces")
-    void normalizePath_noSpaces() {
-        String result = AgentApiClient.normalizePath("C:\\Tools\\test");
-        assertThat(result).isEqualTo("C:\\Tools\\test");
-    }
-
-    @Test
-    @DisplayName("normalizePath should resolve short path for real directory with spaces")
-    void normalizePath_realDirWithSpaces(@TempDir Path tempDir) throws IOException {
-        // 创建一个实际存在的子目录，路径包含空格
-        File spaceDir = new File(tempDir.toFile(), "my tools");
-        assertThat(spaceDir.mkdirs()).isTrue();
-
-        String result = AgentApiClient.normalizePath(spaceDir.getAbsolutePath());
-        assertThat(result).isNotNull().isNotEmpty();
-
-        boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
-        if (isWindows) {
-            // Windows 上应转为短路径（不含空格）
-            assertThat(result).doesNotContain(" ");
-        } else {
-            // 非 Windows 原样返回
-            assertThat(result).isEqualTo(spaceDir.getAbsolutePath());
-        }
+    @DisplayName("workplace 路径（含空格/中文）原样保存，不再改写")
+    void workplacePathKeptVerbatim(@TempDir Path tempDir) {
+        String dir = tempDir.resolve("我的 项目").toString();
+        AgentApiClient client = new AgentApiClient("http://localhost", "k");
+        client.setWorkplaceDirectoryPath(dir);
+        assertThat(client.getConfig().getWorkplaceDirectoryPath()).isEqualTo(dir);
+        assertThat(new File(dir)).as("不应再为短路径转换而创建目录").doesNotExist();
     }
 }

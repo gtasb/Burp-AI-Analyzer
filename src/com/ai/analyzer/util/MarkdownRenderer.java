@@ -315,6 +315,19 @@ public class MarkdownRenderer {
         
         Node child = node.getFirstChild();
         while (child != null) {
+            renderBlock(doc, child, regular, bold, italic, code, link, header1, header2, header3, list);
+            child = child.getNext();
+        }
+    }
+
+    /**
+     * 渲染单个块级节点。未知/HTML 块一律按字面文本输出：渗透测试场景里 payload 恰恰长这样，
+     * 绝不能被静默吞掉，也绝不能被当成 HTML 解释。
+     */
+    private static void renderBlock(StyledDocument doc, Node child, Style regular,
+            Style bold, Style italic, Style code, Style link,
+            Style header1, Style header2, Style header3, Style list) throws BadLocationException {
+        {
             if (child instanceof Heading) {
                 renderHeading(doc, (Heading) child, regular, header1, header2, header3, bold, italic, code, link, list);
             } else if (child instanceof Paragraph) {
@@ -333,9 +346,17 @@ public class MarkdownRenderer {
                 renderTable(doc, (TableBlock) child, regular, bold, italic, code, link);
             } else if (child instanceof ThematicBreak) {
                 doc.insertString(doc.getLength(), "\n", regular);
+            } else if (child instanceof HtmlBlock) {
+                String literal = ((HtmlBlock) child).getLiteral();
+                if (literal != null && !literal.isEmpty()) {
+                    doc.insertString(doc.getLength(), literal.endsWith("\n") ? literal : literal + "\n", code);
+                }
+            } else if (child instanceof ListItem) {
+                renderListItemContent(doc, (ListItem) child, regular, bold, italic, code, link, header1, header2, header3, list);
+            } else if (child.getFirstChild() != null) {
+                // 其它容器块：递归渲染子节点，不丢内容
+                renderNode(doc, child, regular, bold, italic, code, link, header1, header2, header3, list);
             }
-            
-            child = child.getNext();
         }
     }
     
@@ -463,6 +484,9 @@ public class MarkdownRenderer {
                 } else if (child instanceof OrderedList) {
                     // 嵌套的有序列表
                     renderOrderedList(doc, (OrderedList) child, regular, bold, italic, code, link, header1, header2, header3, list);
+                } else {
+                    // 引用、表格、HTML 块等：交给通用块渲染，不能静默丢弃
+                    renderBlock(doc, child, regular, bold, italic, code, link, header1, header2, header3, list);
                 }
                 child = child.getNext();
             }
@@ -816,12 +840,13 @@ public class MarkdownRenderer {
                 doc.insertString(doc.getLength(), "](" + destination + ")", link);
             } else if (child instanceof org.commonmark.node.Image) {
                 org.commonmark.node.Image imgNode = (org.commonmark.node.Image) child;
-                String altText = imgNode.getTitle();
-                if (altText == null || altText.isEmpty()) {
-                    altText = imgNode.getDestination();
-                }
-                doc.insertString(doc.getLength(), "[" + altText + "]", link);
-                doc.insertString(doc.getLength(), "(", link);
+                // alt 文本是子节点（不是 title）；不加载图片，只按字面显示 ![alt](url)
+                String altText = extractText(imgNode);
+                String dest = imgNode.getDestination() == null ? "" : imgNode.getDestination();
+                doc.insertString(doc.getLength(), "![" + altText + "](" + dest + ")", link);
+            } else if (child instanceof HtmlInline) {
+                // 内联 HTML（如 <img onerror=...>）按字面代码样式显示，不解释
+                doc.insertString(doc.getLength(), ((HtmlInline) child).getLiteral(), code);
             } else if (child instanceof HardLineBreak || child instanceof SoftLineBreak) {
                 doc.insertString(doc.getLength(), "\n", regular);
             }
@@ -1040,6 +1065,12 @@ public class MarkdownRenderer {
         while (child != null) {
             if (child instanceof Text) {
                 sb.append(((Text) child).getLiteral());
+            } else if (child instanceof Code) {
+                sb.append(((Code) child).getLiteral());
+            } else if (child instanceof HtmlInline) {
+                sb.append(((HtmlInline) child).getLiteral());
+            } else if (child instanceof SoftLineBreak || child instanceof HardLineBreak) {
+                sb.append(' ');
             } else {
                 sb.append(extractText(child));
             }

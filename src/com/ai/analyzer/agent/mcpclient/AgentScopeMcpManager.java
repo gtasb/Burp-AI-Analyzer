@@ -156,13 +156,39 @@ public class AgentScopeMcpManager {
         }
     }
 
+    private static final java.util.regex.Pattern SECRET_QUERY = java.util.regex.Pattern.compile(
+            "(?i)([?&][^=&#]*(?:key|token|secret|auth|pass|pwd|session|sig|jwt|credential)[^=&#]*=)[^&#|\\s]+");
+    private static final java.util.regex.Pattern SECRET_PATH = java.util.regex.Pattern.compile(
+            "/[A-Za-z0-9_\\-.+=%]{20,}(?=/|$|[?#|\\s])");
+    /** scheme://user:pass@host */
+    private static final java.util.regex.Pattern USERINFO = java.util.regex.Pattern.compile(
+            "(?i)([a-z][a-z0-9+.-]*://)[^/@\\s|]+@");
+    /** 命令行参数里的凭据：--api-key xxx / --token=xxx / sk-xxx */
+    private static final java.util.regex.Pattern SECRET_ARG = java.util.regex.Pattern.compile(
+            "(?i)(--?[a-z-]*(?:key|token|secret|pass|auth)[a-z-]*[=\\s]+)\\S+");
+    private static final java.util.regex.Pattern BEARER_LIKE = java.util.regex.Pattern.compile(
+            "(?i)\\b(?:sk|tvly|ghp|xox[bp])-[A-Za-z0-9_-]{8,}|\\beyJ[\\w-]{5,}\\.[\\w.-]+");
+
+    /**
+     * 日志用：抹掉 URL 里的凭据。插件日志会落盘到 ~/ai-analyzer-logs，
+     * 曾明文写出 Tavily 的 ?tavilyApiKey= 与 Burp MCP 路径里的访问令牌。
+     */
+    public static String redact(String text) {
+        if (text == null) return null;
+        String out = USERINFO.matcher(text).replaceAll("$1***@");
+        out = SECRET_QUERY.matcher(out).replaceAll("$1***");
+        out = SECRET_ARG.matcher(out).replaceAll("$1***");
+        out = BEARER_LIKE.matcher(out).replaceAll("***");
+        return SECRET_PATH.matcher(out).replaceAll("/***");
+    }
+
     private static void recordRegistration(String endpointKey) {
         int count = endpointRegistrations.merge(endpointKey, 1, Integer::sum);
         if (count == 1) {
-            AppLogBuffer.info("AgentScopeMcpManager", "已建立共享 MCP 连接: " + endpointKey);
+            AppLogBuffer.info("AgentScopeMcpManager", "已建立共享 MCP 连接: " + redact(endpointKey));
         } else if (count == 2) {
             AppLogBuffer.info("AgentScopeMcpManager",
-                    "MCP 端点被多个 toolkit 复用共享连接（主动/被动共用，不再重复建连）: " + endpointKey);
+                    "MCP 端点被多个 toolkit 复用共享连接（主动/被动共用，不再重复建连）: " + redact(endpointKey));
         }
     }
 
@@ -316,7 +342,7 @@ public class AgentScopeMcpManager {
                 long elapsedMs = (System.nanoTime() - started) / 1_000_000;
                 if (elapsedMs > 1500) {
                     AppLogBuffer.info("AgentScopeMcpManager", "MCP 握手较慢: " + serverName
-                            + " mode=" + mode + " " + elapsedMs + "ms url=" + url);
+                            + " mode=" + mode + " " + elapsedMs + "ms url=" + redact(url));
                 }
                 return client;
             } catch (Exception e) {
@@ -350,7 +376,7 @@ public class AgentScopeMcpManager {
             sb.append("\n  ").append(i + 1).append(") ");
             appendCause(sb, suppressed[i]);
         }
-        return sb.toString();
+        return redact(sb.toString());
     }
 
     private static void appendCause(StringBuilder sb, Throwable t) {
@@ -452,13 +478,13 @@ public class AgentScopeMcpManager {
             }
             clients.add(client);
             recordRegistration(key);
-            AppLogBuffer.info("AgentScopeMcpManager", "Burp MCP registered (shared): " + url);
-            DebugContext.log("AgentScopeMcpManager", "burp_mcp_registered", Map.of("url", url));
+            AppLogBuffer.info("AgentScopeMcpManager", "Burp MCP registered (shared): " + redact(url));
+            DebugContext.log("AgentScopeMcpManager", "burp_mcp_registered", Map.of("url", redact(url)));
         } catch (Exception e) {
             AppLogBuffer.info("AgentScopeMcpManager",
-                    "Burp MCP registration failed (" + url + "): " + describeFailure(e));
+                    "Burp MCP registration failed (" + redact(url) + "): " + describeFailure(e));
             DebugContext.log("AgentScopeMcpManager", "burp_mcp_failed",
-                    Map.of("url", url, "error", describeFailure(e)));
+                    Map.of("url", redact(url), "error", describeFailure(e)));
         }
 
         return clients;

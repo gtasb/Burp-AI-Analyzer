@@ -97,6 +97,9 @@ public class ScanResult {
     /** 用户手动跳过：置位后不再启动分析，已在分析中的结果也不回写 */
     private volatile boolean skipRequested;
     private volatile String skipReason;
+    /** 所属项目（入队时捕获，之后不变）；未启用项目管理时为 null */
+    private volatile com.ai.analyzer.project.ProjectContext project;
+
     /** 完成计数只允许加一次（跳过与消费者线程可能并发） */
     private final java.util.concurrent.atomic.AtomicBoolean completionCounted =
             new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -137,6 +140,21 @@ public class ScanResult {
     }
     
     // ========== Getters ==========
+
+    public com.ai.analyzer.project.ProjectContext getProject() {
+        return project;
+    }
+
+    /** 只能在入队前设置一次。 */
+    public void setProject(com.ai.analyzer.project.ProjectContext project) {
+        this.project = project;
+    }
+
+    /** 所属项目 id；未启用项目管理时为默认项目。 */
+    public String getProjectId() {
+        com.ai.analyzer.project.ProjectContext p = project;
+        return p != null ? p.id() : com.ai.analyzer.project.Project.DEFAULT_ID;
+    }
     
     public int getId() {
         return id;
@@ -311,12 +329,28 @@ public class ScanResult {
     /**
      * 标记扫描开始
      */
-    public synchronized void markScanning() {
+    /** @return false 表示已结束或已跳过，调用方不应再发起分析 */
+    public synchronized boolean markScanning() {
         if (skipRequested) {
             this.status = ScanStatus.SKIPPED;
-            return;
+            return false;
         }
+        if (isTerminal()) return false;
         this.status = ScanStatus.SCANNING;
+        return true;
+    }
+
+    /** 终态不可被迟到的消费者/回调改写（之前 COMPLETED 会被 markScanning/markError 覆盖）。 */
+    private boolean isTerminal() {
+        return status == ScanStatus.COMPLETED || status == ScanStatus.ERROR
+                || status == ScanStatus.CANCELLED || status == ScanStatus.SKIPPED;
+    }
+
+    static boolean startsWithLowValueMarker(String result) {
+        if (result == null) return false;
+        String t = result.replaceFirst("(?is)^\\s*<think>.*?</think>", "")
+                .replaceFirst("^[\\s*_`>#-]+", "");
+        return t.startsWith(LOW_VALUE_MARKER);
     }
 
     /** AI 判定低价值流量时约定输出的标记前缀（见被动扫描提示词）。 */
@@ -331,7 +365,9 @@ public class ScanResult {
             this.status = ScanStatus.SKIPPED;
             return;
         }
-        if (result != null && result.contains(LOW_VALUE_MARKER)) {
+        // 只认输出开头的标记（容忍 think 块、markdown 符号、反引号）：完整报告里引用/回显了这个串
+        // （目标可借此规避）不能被当成低价值而整条丢弃
+        if (startsWithLowValueMarker(result)) {
             // AI 在分析前判定该流量价值不大：标记为跳过，不计入风险统计
             this.skipRequested = true;
             this.skipReason = "AI 判定低价值流量";
@@ -353,6 +389,7 @@ public class ScanResult {
             this.status = ScanStatus.SKIPPED;
             return;
         }
+        if (isTerminal()) return;
         this.status = ScanStatus.ERROR;
         this.errorMessage = error;
         this.completedTime = LocalDateTime.now();
@@ -366,6 +403,7 @@ public class ScanResult {
             this.status = ScanStatus.SKIPPED;
             return;
         }
+        if (isTerminal()) return;
         this.status = ScanStatus.CANCELLED;
         this.completedTime = LocalDateTime.now();
     }
@@ -392,142 +430,11 @@ public class ScanResult {
     }
     
     /**
-     * 从AI响应中解析风险等级
-     * 优先级：严重 > 高 > 中 > 低 > 信息 > 无
-     *
-     * 解析策略：
-     * 1. 先检查"严重程度: X"格式的明确等级标注（最高优先级；明确等级不应被正文里的
-     *    “未发现…”字样覆盖，否则「未发现明显问题，但存在 SQL 注入，严重程度: 高」会被降为无）
-     * 2. 再检查否定语句（"未发现"/"没有"/"不存在"等 + "漏洞"/"问题"/"风险"）
-     * 3. 最后按优先级匹配风险关键词
+     * 从 AI 响应判定风险等级，规则见 {@link RiskLevelParser}：
+     * 约定结论行 FINAL_RISK &gt; 最后一轮结论 &gt; 等级标注（含 Risk Level / 严重程度）&gt; 分句关键词（处理否定）。
      */
     private RiskLevel parseRiskLevelFromResult(String result) {
-        if (result == null || result.isEmpty()) {
-            return RiskLevel.NONE;
-        }
-
-        String lower = result.toLowerCase();
-
-        // 第一步：明确等级标注优先
-        RiskLevel explicitLevel = parseExplicitSeverityLabel(lower);
-        if (explicitLevel != null) {
-            return explicitLevel;
-        }
-
-        // 第二步：检查否定语句——AI 明确表示没有发现漏洞/问题/风险
-        if (isNegativeAssessment(lower)) {
-            return RiskLevel.NONE;
-        }
-
-        // 第三步：按优先级检查风险关键词（排除已被"严重程度:"模式覆盖的误匹配）
-        if (lower.contains("critical") ||
-            lower.contains("紧急") || lower.contains("rce") ||
-            lower.contains("远程代码执行") ||
-            containsStandalone(lower, "严重")) {
-            return RiskLevel.CRITICAL;
-        }
-
-        if (lower.contains("高危") || lower.contains("高风险") ||
-            lower.contains("severity: high") ||
-            lower.contains("sql注入") || lower.contains("sql injection") ||
-            lower.contains("命令注入") || lower.contains("command injection") ||
-            lower.contains("xxe") || lower.contains("ssrf")) {
-            return RiskLevel.HIGH;
-        }
-
-        if (lower.contains("中危") || lower.contains("中风险") ||
-            lower.contains("severity: medium") ||
-            lower.contains("xss") || lower.contains("跨站脚本") ||
-            lower.contains("csrf") || lower.contains("越权") ||
-            lower.contains("信息泄露")) {
-            return RiskLevel.MEDIUM;
-        }
-
-        if (lower.contains("低危") || lower.contains("低风险") ||
-            lower.contains("severity: low")) {
-            return RiskLevel.LOW;
-        }
-
-        if (lower.contains("建议") || lower.contains("注意")) {
-            return RiskLevel.INFO;
-        }
-
-        if (lower.contains("漏洞") || lower.contains("vulnerability") ||
-            lower.contains("risk")) {
-            return RiskLevel.MEDIUM;
-        }
-
-        return RiskLevel.NONE;
-    }
-
-    /**
-     * 判断 AI 响应是否为否定性安全评估（即"安全/无风险"的结论）
-     */
-    private boolean isNegativeAssessment(String lower) {
-        String[] negativeIndicators = {
-            "未发现", "没有发现", "不存在", "没有明显",
-            "无安全问题", "no vulnerabilit", "no security issue",
-            "no significant", "未检测到"
-        };
-        String[] negativeTargets = {
-            "漏洞", "问题", "风险", "威胁",
-            "vulnerability", "issue", "risk", "threat"
-        };
-
-        for (String indicator : negativeIndicators) {
-            if (lower.contains(indicator)) {
-                for (String target : negativeTargets) {
-                    if (lower.contains(target)) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        if (lower.contains("安全") && lower.contains("良好")) {
-            return true;
-        }
-
-        return false;
-    }
-
-    /**
-     * 解析"严重程度: X"或"severity: X"格式的明确等级标注
-     * 返回 null 表示未找到明确标注
-     */
-    private RiskLevel parseExplicitSeverityLabel(String lower) {
-        String[] severityPrefixes = {"严重程度:", "严重程度：", "风险等级:", "风险等级：", "severity:"};
-        for (String prefix : severityPrefixes) {
-            int idx = lower.indexOf(prefix);
-            if (idx >= 0) {
-                String afterPrefix = lower.substring(idx + prefix.length()).trim();
-                String segment = afterPrefix.length() > 20 ? afterPrefix.substring(0, 20) : afterPrefix;
-                if (segment.startsWith("严重") || segment.startsWith("critical")) return RiskLevel.CRITICAL;
-                if (segment.startsWith("高") || segment.startsWith("high")) return RiskLevel.HIGH;
-                if (segment.startsWith("中") || segment.startsWith("medium")) return RiskLevel.MEDIUM;
-                if (segment.startsWith("低") || segment.startsWith("low")) return RiskLevel.LOW;
-                if (segment.startsWith("信息") || segment.startsWith("info")) return RiskLevel.INFO;
-                if (segment.startsWith("无") || segment.startsWith("none")) return RiskLevel.NONE;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * 检查关键词是否独立出现（不是"严重程度"等复合词的一部分）
-     */
-    private boolean containsStandalone(String text, String keyword) {
-        int idx = text.indexOf(keyword);
-        while (idx >= 0) {
-            boolean isPartOfSeverityLabel =
-                (idx + keyword.length() < text.length()) &&
-                text.substring(idx).startsWith("严重程度");
-            if (!isPartOfSeverityLabel) {
-                return true;
-            }
-            idx = text.indexOf(keyword, idx + keyword.length());
-        }
-        return false;
+        return RiskLevelParser.parse(result);
     }
     
     /**

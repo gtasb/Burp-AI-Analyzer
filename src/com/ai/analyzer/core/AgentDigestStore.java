@@ -6,23 +6,19 @@ import java.util.List;
 /**
  * 单向上下文共享：侧栏 agent 每轮完成的结论摘要，供主动扫描 agent 在下一轮读取。
  *
- * <p>只保存 assistant 的纯文本结论（不含工具调用轨迹、不含 reasoning），
+ * <p>每个项目一个实例（{@code ProjectContext.digests()}），因此 A 项目的侧栏结论不会注入 B 项目的主动 agent。
+ * 只保存 assistant 的纯文本结论（不含工具调用轨迹、不含 reasoning），
  * 避免把 tool_calls 历史注入另一个 agent 造成工具配对/DeepSeek reasoning 问题。
  */
 public final class AgentDigestStore {
 
-    private static final AgentDigestStore INSTANCE = new AgentDigestStore();
     private static final int MAX_ENTRIES = 30;
     private static final int MAX_ENTRY_CHARS = 4_000;
     private static final int MAX_RENDER_CHARS = 6_000;
 
     private final List<String> entries = new ArrayList<>();
 
-    private AgentDigestStore() {
-    }
-
-    public static AgentDigestStore getInstance() {
-        return INSTANCE;
+    public AgentDigestStore() {
     }
 
     /** 记录一条侧栏结论摘要（重复内容跳过）。 */

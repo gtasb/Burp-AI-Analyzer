@@ -111,6 +111,8 @@ public class ActiveAnalysisPanel extends JPanel {
         this.stateListener = listener;
         this.dataSource = ds;
         setupAgentHITL();
+        // 启动即回到该项目上次的主动会话（客户端已从项目状态恢复 sessionId）
+        restoreSessionFromClient();
     }
 
     public void setActiveMode(boolean active, JTextArea prompt) {
@@ -134,6 +136,130 @@ public class ActiveAnalysisPanel extends JPanel {
         refreshSessionCombo();
     }
 
+    /** 当前项目的会话存储；未绑定项目时为 null。 */
+    private com.ai.analyzer.core.SessionStore sessionStore() {
+        com.ai.analyzer.project.ProjectContext ctx = apiClient == null ? null : apiClient.project();
+        return ctx == null ? null : ctx.sessions();
+    }
+
+    /**
+     * 切换项目后重置面板（EDT）：中断在途分析，丢弃旧项目的一切 UI 状态与迟到回调，
+     * 恢复新项目上次的主动会话并重放其轮次（没有则空白），刷新会话下拉。
+     */
+    public void resetForProject() {
+        // 整理链可能仍在跑：走完整的停止路径（停 coordinator + 整理 agent），不能只把按钮藏起来
+        stopOrganizerIfRunning();
+        clearGeneration++;
+        analysisRunId++;
+        if (currentWorker != null && !currentWorker.isDone()) {
+            if (apiClient != null) {
+                apiClient.cancelStreaming();
+            }
+            currentWorker.cancel(true);
+        }
+        if (apiClient != null) {
+            apiClient.removeModelBehaviorConsumer(modelBehaviorConsumer);
+        }
+        currentWorker = null;
+        isAnalyzing = false;
+        if (currentAssistant != null) {
+            currentAssistant.finish();
+            currentAssistant = null;
+        }
+        pendingDirectRequest = null;
+        lastHttpContent = "";
+        lastTargetDesc = "";
+        lastDetail = "";
+        lastMethod = null;
+        lastUrl = null;
+        lastHasRequest = false;
+        nextRunAuto = false;
+        currentThinking.setLength(0);
+        lastThinkingRenderAt = 0;
+        activeRound = 0;
+        currentSessionId = null;
+        // 提示词输入框是全局设置（随设置保存/恢复），切项目不清空
+        timeline.clear();
+        if (targetLabel != null) targetLabel.setText("未选择请求 — 自由对话模式");
+        if (targetDetailLabel != null) targetDetailLabel.setText("");
+        if (phaseLabel != null) phaseLabel.setText("阶段：空闲");
+        if (roundLabel != null) roundLabel.setText("轮次：0");
+        restoreSessionFromClient();
+        notifyStateChanged();
+    }
+
+    /**
+     * 客户端的会话 id 被外部改变后（如设置页「清理 AGENT_MEMORY」调用 purgeAgentMemory）重新对齐（EDT）：
+     * 停分析与整理链、清时间线，按客户端当前 id 恢复（无记录则空白），刷新下拉。
+     */
+    public void syncSessionFromClient() {
+        if (apiClient == null) return;
+        if (isAnalyzing) {
+            stopAnalysis();
+        }
+        stopOrganizerIfRunning();
+        clearGeneration++;
+        analysisRunId++;
+        currentSessionId = null;
+        currentThinking.setLength(0);
+        activeRound = 0;
+        setLoopRound(0);
+        timeline.clear();
+        setOrganizerPhase("空闲");
+        restoreSessionFromClient();
+        notifyStateChanged();
+    }
+
+    /** 以客户端当前 sessionId 为准恢复会话：有记录则重放，没有则空白。 */
+    private void restoreSessionFromClient() {
+        if (apiClient == null) {
+            refreshSessionCombo();
+            return;
+        }
+        String sid = apiClient.getCurrentSessionId();
+        com.ai.analyzer.core.SessionStore store = sessionStore();
+        com.ai.analyzer.core.SessionStore.SessionDetail detail =
+                store == null || sid == null ? null : store.detail(sid);
+        if (detail != null) {
+            currentSessionId = sid;
+            timeline.clear();
+            replayTurns(detail);
+            setOrganizerPhase("会话 · " + detail.session().title());
+        }
+        refreshSessionCombo();
+    }
+
+    private void replayTurns(com.ai.analyzer.core.SessionStore.SessionDetail detail) {
+        if (detail.turns().isEmpty()) {
+            timeline.addSystem("会话「" + detail.session().title() + "」还没有记录的轮次");
+            activeRound = 0;
+            setLoopRound(0);
+            return;
+        }
+        timeline.addSystem("已恢复会话「" + detail.session().title() + "」（可继续对话）");
+        for (com.ai.analyzer.core.SessionStore.Turn t : detail.turns()) {
+            timeline.replayRun(t.time() > 0
+                    ? java.time.LocalDateTime.ofInstant(
+                            java.time.Instant.ofEpochMilli(t.time()),
+                            java.time.ZoneId.systemDefault()).format(
+                            java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                    : "", t.method(), t.url(), t.prompt(), t.result());
+        }
+        activeRound = detail.turns().size();
+        setLoopRound(activeRound);
+    }
+
+    /** 整理 agent 正在跑时先停掉整条链（切换/新建/删除会话前调用）。 */
+    private void stopOrganizerIfRunning() {
+        if (!organizerRunning) return;
+        Runnable action = stopLoopAction;
+        if (action != null) {
+            action.run();
+        }
+        organizerRunning = false;
+        updateStopButtonState();
+    }
+
     public boolean isAnalyzing() {
         return isAnalyzing;
     }
@@ -147,6 +273,12 @@ public class ActiveAnalysisPanel extends JPanel {
     }
 
     public boolean continueWithInstruction(String instruction) {
+        RoundTag tag = lastOrganizerTag;
+        if (tag != null && !tagIsCurrent(tag)) {
+            // 旧项目/旧会话的整理结论迟到：静默丢弃（返回 true，避免调用方据此 stop 掉当前的循环）
+            lastOrganizerTag = null;
+            return true;
+        }
         if (isAnalyzing || apiClient == null) return false;
         String prompt = instruction == null ? "" : instruction.trim();
         if (prompt.isEmpty()) return false;
@@ -320,7 +452,8 @@ public class ActiveAnalysisPanel extends JPanel {
         sessionCombo.setMaximumSize(new Dimension(260, 24));
         sessionCombo.setPreferredSize(new Dimension(260, 24));
         sessionCombo.setAlignmentY(Component.CENTER_ALIGNMENT);
-        sessionCombo.setToolTipText("会话列表（最新在前）：切换到任意历史会话继续聊，上下文保留");
+        sessionCombo.setToolTipText("本项目的会话列表（最近活跃在前）：切回后用同一会话 id 继续，"
+                + "模型上下文按会话保存在 AgentScope 状态库，插件重启后仍可续聊；删除会话会一并删除其上下文");
         sessionCombo.setRenderer(new javax.swing.DefaultListCellRenderer() {
             @Override
             public java.awt.Component getListCellRendererComponent(
@@ -359,7 +492,7 @@ public class ActiveAnalysisPanel extends JPanel {
         row.add(Box.createHorizontalStrut(6));
 
         JButton deleteSessionButton = new JButton("删除");
-        deleteSessionButton.setToolTipText("删除当前选中的会话（不可恢复）");
+        deleteSessionButton.setToolTipText("删除当前选中的会话及其模型上下文（不可恢复）");
         deleteSessionButton.setAlignmentY(Component.CENTER_ALIGNMENT);
         UIStyles.styleSecondary(deleteSessionButton);
         deleteSessionButton.addActionListener(e -> deleteCurrentSession());
@@ -621,14 +754,26 @@ public class ActiveAnalysisPanel extends JPanel {
         lastMethod = method;
         lastUrl = url;
         lastHasRequest = hasRequest;
+        // 开跑前登记客户端当前的会话 id（不要跑完再换新 id：那会让第二轮丢掉首轮上下文）
+        final com.ai.analyzer.project.ProjectContext runProject = apiClient != null ? apiClient.project() : null;
+        final String runSessionId;
         if (apiClient != null) {
             apiClient.setNextRunContext(method, url, hasRequest);
             if (nextRunAuto) {
                 apiClient.setNextRunIsAutoRound();
             }
             apiClient.clearLastCompletedRun();
+            runSessionId = apiClient.ensureTrackedSession(sessionTitle(method, url));
+            if (!runSessionId.equals(currentSessionId)) {
+                currentSessionId = runSessionId;
+                refreshSessionCombo();
+            }
+        } else {
+            runSessionId = currentSessionId;
         }
         final int runId = ++analysisRunId;
+        // 本轮的界面代数与项目代数：整理 agent 之后对本轮的投递都要与它对账
+        final RoundTag runTag = new RoundTag(clearGeneration, apiClient != null ? apiClient.projectEpoch() : -1);
         activeRound++;
         setLoopRound(activeRound);
         setOrganizerPhase("主动分析中（第 " + activeRound + " 轮）");
@@ -654,13 +799,15 @@ public class ActiveAnalysisPanel extends JPanel {
             @Override
             protected Void doInBackground() {
                 try {
+                    // 带上 EDT 上捕获的项目代数与会话 id：其间切了项目/会话则客户端放弃本轮
                     apiClient.analyzeRequestStream(
                             httpContent == null ? "" : httpContent,
                             userPrompt == null ? "" : userPrompt,
                             chunk -> {
                                 if (isCancelled() || !isAnalyzing || runId != analysisRunId) return;
                                 block.append(chunk);
-                            });
+                            },
+                            runTag.epoch(), runSessionId);
                 } catch (Exception e) {
                     if (isCancelled() || runId != analysisRunId) return null;
                     SwingUtilities.invokeLater(() -> timeline.addSystem("分析错误: " + e.getMessage()));
@@ -678,7 +825,7 @@ public class ActiveAnalysisPanel extends JPanel {
                         timeline.finishAssistant();
                         currentAssistant = null;
                         String result = block.text();
-                        recordRunAsync(method, url, userPrompt, result);
+                        recordRunAsync(runProject, runSessionId, method, url, userPrompt, result);
                         java.util.function.Consumer<AgentApiClient.CompletedRun> cb = onRunCompleted;
                         // Loop 模式勾选时，任何分析完成都触发 organizer（含自由对话轮）。
                         // organizer 的系统提示词已约束它不做无关侦察，只整理本轮产出。
@@ -700,6 +847,7 @@ public class ActiveAnalysisPanel extends JPanel {
                         if (cb != null && apiClient != null && loopEnabled) {
                             AgentApiClient.CompletedRun completedRun = apiClient.getLastCompletedRun();
                             if (completedRun != null) {
+                                roundTags.put(completedRun, runTag);
                                 SwingUtilities.invokeLater(() -> cb.accept(completedRun));
                             } else if (nextRunAuto) {
                                 SwingUtilities.invokeLater(() -> timeline.addSystem(
@@ -863,12 +1011,48 @@ public class ActiveAnalysisPanel extends JPanel {
 
     public void setOrganizerPhase(String phase) {
         boolean running = phase != null && (phase.startsWith("整理中") || phase.startsWith("继续分析"));
+        final RoundTag tag = organizerTagOrNow();
+        if (com.ai.analyzer.agent.organizer.OrganizerCoordinator.currentRoundRun() != null) {
+            lastOrganizerTag = tag;
+        }
         SwingUtilities.invokeLater(() -> {
+            if (!tagIsCurrent(tag)) return; // 旧项目/旧会话的整理轮迟到：丢弃
             if (phaseLabel != null && phase != null) phaseLabel.setText("阶段：" + phase);
             organizerRunning = running;
             updateStopButtonState();
             if (tokenLabel != null) tokenLabel.setText(TokenUsageTracker.instance().snapshot().summary());
         });
+    }
+
+    /** 一轮主动分析开跑时的界面代数（clearGeneration）与项目代数。 */
+    private record RoundTag(int clearGen, long epoch) {
+    }
+
+    private boolean tagIsCurrent(RoundTag t) {
+        return t.clearGen() == clearGeneration
+                && (apiClient == null || t.epoch() < 0 || t.epoch() == apiClient.projectEpoch());
+    }
+
+    /** 每轮交接 → 开跑时的代数（只保留最近若干轮）。 */
+    private final java.util.Map<AgentApiClient.CompletedRun, RoundTag> roundTags =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(16, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<AgentApiClient.CompletedRun, RoundTag> e) {
+                    return size() > 16;
+                }
+            });
+    /** 最近一次来自整理线程的阶段投递所属轮次（continueWithInstruction 据此丢弃迟到的续跑）。 */
+    private volatile RoundTag lastOrganizerTag;
+
+    /** 整理线程上：取该轮开跑时的代数；其它调用：以调用时刻为准。 */
+    private RoundTag organizerTagOrNow() {
+        AgentApiClient.CompletedRun run = com.ai.analyzer.agent.organizer.OrganizerCoordinator.currentRoundRun();
+        if (run != null) {
+            RoundTag tag = roundTags.get(run);
+            // 整理线程上但不是本面板当前代发起的轮：视为过期
+            return tag != null ? tag : new RoundTag(Integer.MIN_VALUE, Long.MIN_VALUE);
+        }
+        return new RoundTag(clearGeneration, apiClient != null ? apiClient.projectEpoch() : -1);
     }
 
     /** 整理 agent 是否正在跑（决定停止按钮是否可用）。 */
@@ -889,9 +1073,9 @@ public class ActiveAnalysisPanel extends JPanel {
 
     public void appendOrganizerEvent(String text) {
         if (text == null || text.isBlank()) return;
-        final int gen = clearGeneration;
+        final RoundTag tag = organizerTagOrNow();
         SwingUtilities.invokeLater(() -> {
-            if (gen != clearGeneration) return; // clear 后丢弃过期事件
+            if (!tagIsCurrent(tag)) return; // clear/切会话/切项目后丢弃过期事件
             String timestamp = java.time.LocalDateTime.now().format(
                     java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"));
             timeline.addOrganizerEvent("[" + timestamp + "] " + text.replaceAll("\\s+", " ").trim());
@@ -900,9 +1084,9 @@ public class ActiveAnalysisPanel extends JPanel {
 
     public void showOrganizerReport(String markdown, java.nio.file.Path file) {
         if (markdown == null || markdown.isBlank()) return;
-        final int gen = clearGeneration;
+        final RoundTag tag = organizerTagOrNow();
         SwingUtilities.invokeLater(() -> {
-            if (gen != clearGeneration) return; // clear 后丢弃过期报告
+            if (!tagIsCurrent(tag)) return; // clear/切会话/切项目后丢弃过期报告
             timeline.finishOrganizer();
             timeline.addReport(markdown, file);
             if (tokenLabel != null) tokenLabel.setText(TokenUsageTracker.instance().snapshot().summary());
@@ -917,8 +1101,9 @@ public class ActiveAnalysisPanel extends JPanel {
             sessionCombo.removeAllItems();
             String current = currentSessionId;
             com.ai.analyzer.core.SessionStore.Session toSelect = null;
+            com.ai.analyzer.core.SessionStore store = sessionStore();
             for (com.ai.analyzer.core.SessionStore.Session s
-                    : com.ai.analyzer.core.SessionStore.getInstance().list()) {
+                    : store == null ? java.util.List.<com.ai.analyzer.core.SessionStore.Session>of() : store.list()) {
                 sessionCombo.addItem(s);
                 if (current != null && s.id().equals(current)) toSelect = s;
             }
@@ -932,30 +1117,22 @@ public class ActiveAnalysisPanel extends JPanel {
     private void switchToSession(com.ai.analyzer.core.SessionStore.Session s) {
         if (s == null || apiClient == null) return;
         if (s.id().equals(currentSessionId)) return;
+        stopOrganizerIfRunning();
         if (!apiClient.switchSession(s.id())) {
             refreshSessionCombo();
             return;
         }
+        clearGeneration++;
         currentSessionId = s.id();
         timeline.clear();
         currentThinking.setLength(0);
         activeRound = 0;
         setLoopRound(0);
         setOrganizerPhase("会话 · " + s.title());
-        com.ai.analyzer.core.SessionStore.SessionDetail detail =
-                com.ai.analyzer.core.SessionStore.getInstance().detail(s.id());
-        if (detail != null && !detail.turns().isEmpty()) {
-            timeline.addSystem("已切换会话（上下文保留，可继续对话）");
-            for (com.ai.analyzer.core.SessionStore.Turn t : detail.turns()) {
-                timeline.replayRun(t.time() > 0
-                        ? java.time.LocalDateTime.ofInstant(
-                                java.time.Instant.ofEpochMilli(t.time()),
-                                java.time.ZoneId.systemDefault()).format(
-                                java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-                        : "", t.method(), t.url(), t.prompt(), t.result());
-            }
-            activeRound = detail.turns().size();
-            setLoopRound(activeRound);
+        com.ai.analyzer.core.SessionStore store = sessionStore();
+        com.ai.analyzer.core.SessionStore.SessionDetail detail = store == null ? null : store.detail(s.id());
+        if (detail != null) {
+            replayTurns(detail);
         } else {
             timeline.addSystem("已切换到空会话（" + s.title() + "）");
         }
@@ -980,16 +1157,14 @@ public class ActiveAnalysisPanel extends JPanel {
             isAnalyzing = false;
             notifyStateChanged();
         }
+        stopOrganizerIfRunning();
         String title = nextSessionTitle();
+        // 只换 sessionId：旧会话的记录与模型上下文都保留，可从下拉切回
+        if (apiClient != null) {
+            apiClient.cancelStreaming();
+        }
         currentSessionId = apiClient != null
                 ? apiClient.beginTrackedSession(title) : "untracked-" + java.util.UUID.randomUUID();
-        if (apiClient != null) {
-            // beginTrackedSession 只换 id；重置运行时状态（挂起确认/工具缓冲），
-            // 但不清长期记忆目录——上下文随 sessionId 天然隔离
-            apiClient.startNewSession();
-            // startNewSession 又生成了新 id，覆盖回登记过的那个
-            apiClient.switchSession(currentSessionId);
-        }
         if (currentAssistant != null) {
             currentAssistant.finish();
             currentAssistant = null;
@@ -1029,47 +1204,56 @@ public class ActiveAnalysisPanel extends JPanel {
                 "删除会话「" + s.title() + "」？不可恢复。", "确认删除",
                 javax.swing.JOptionPane.YES_NO_OPTION);
         if (confirm != javax.swing.JOptionPane.YES_OPTION) return;
-        com.ai.analyzer.core.SessionStore.getInstance().deleteSession(s.id());
+        deleteSession(s.id());
+    }
+
+    /** 删除会话记录及其模型上下文；删的是当前会话时顺延到一个新 id（只换 id，不动其它会话）。 */
+    void deleteSession(String sessionId) {
+        boolean isCurrent = sessionId.equals(currentSessionId)
+                || (apiClient != null && sessionId.equals(apiClient.getCurrentSessionId()));
         if (isCurrent) {
-            // 删的是当前会话：顺延到新会话
+            stopOrganizerIfRunning();
+        }
+        com.ai.analyzer.core.SessionStore store = sessionStore();
+        if (store != null) {
+            store.deleteSession(sessionId);
+        }
+        if (isCurrent) {
+            clearGeneration++;
             if (apiClient != null) {
                 apiClient.startNewSession();
                 currentSessionId = apiClient.getCurrentSessionId();
+            } else {
+                currentSessionId = null;
             }
             timeline.clear();
             activeRound = 0;
             setLoopRound(0);
             setOrganizerPhase("空闲");
         }
+        final AgentApiClient client = apiClient;
+        if (client != null) {
+            // 删除状态可能要先初始化运行时（MCP 握手），不能放在 EDT
+            Thread t = new Thread(() -> client.deleteSessionState(sessionId), "session-state-delete");
+            t.setDaemon(true);
+            t.start();
+        }
         refreshSessionCombo();
     }
 
-    private void recordRunAsync(String method, String url, String prompt, String result) {
-        if (result == null || result.isBlank()) return;
-        // 会话归属：没开过会话（插件启动后直接分析）时按 target 建一个
-        final String sessionId = ensureSessionForRun(method, url);
+    /** 把本轮写进开跑时捕获的 (项目, 会话)——项目/会话中途切换也不会写错地方。 */
+    private void recordRunAsync(com.ai.analyzer.project.ProjectContext ctx, String sessionId,
+                                String method, String url, String prompt, String result) {
+        if (result == null || result.isBlank() || ctx == null || sessionId == null) return;
         Thread t = new Thread(() -> {
             try {
-                com.ai.analyzer.core.SessionStore.getInstance().addTurn(sessionId,
-                        sessionTitle(method, url), method, url, prompt, result);
+                ctx.sessions().addTurn(sessionId, sessionTitle(method, url), method, url, prompt, result);
             } catch (Exception ignored) {
             }
             SwingUtilities.invokeLater(this::refreshSessionCombo);
         }, "analysis-run-save");
         t.setDaemon(true);
         t.start();
-    }
-
-    /** 确保当前轮落在某个会话里：有 sessionId 用之；没有则新建并同步给 agent。 */
-    private String ensureSessionForRun(String method, String url) {
-        String sid = currentSessionId;
-        if (sid != null && !sid.isBlank()) return sid;
-        String title = sessionTitle(method, url);
-        sid = apiClient != null
-                ? apiClient.beginTrackedSession(title)
-                : "untracked-" + java.util.UUID.randomUUID();
-        currentSessionId = sid;
-        return sid;
     }
 
     private String sessionTitle(String method, String url) {

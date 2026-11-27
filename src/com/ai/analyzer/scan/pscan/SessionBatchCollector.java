@@ -24,6 +24,8 @@ public class SessionBatchCollector {
         public final String sessionKey;
         public final List<HttpRequestResponse> requests;
         public volatile long lastActivity;
+        /** 批次所属项目：同一会话的流量在不同项目里分开聚合 */
+        public volatile com.ai.analyzer.project.ProjectContext project;
 
         public Batch(String sessionKey, HttpRequestResponse first) {
             this.sessionKey = sessionKey;
@@ -52,11 +54,17 @@ public class SessionBatchCollector {
      * @return 批次已满需要立即提交时返回该批次（并已从收集器移除）；否则返回 null
      */
     public Batch add(HttpRequestResponse rr) {
-        String sessionKey = RequestFingerprint.sessionKey(rr);
+        return add(null, rr);
+    }
+
+    /** @param project 流量所属项目；null 表示未启用项目管理 */
+    public Batch add(com.ai.analyzer.project.ProjectContext project, HttpRequestResponse rr) {
+        String sessionKey = (project == null ? "" : project.id() + "|") + RequestFingerprint.sessionKey(rr);
         synchronized (batches) {
             Batch batch = batches.get(sessionKey);
             if (batch == null) {
                 batch = new Batch(sessionKey, rr);
+                batch.project = project;
                 batches.put(sessionKey, batch);
                 if (batch.requests.size() >= maxRequests) {
                     batches.remove(sessionKey);

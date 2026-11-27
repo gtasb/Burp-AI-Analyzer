@@ -93,11 +93,41 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
     private final Path stateWorkspacePath;
     private final boolean disableMemoryTools;
     private final boolean disableMemoryHooks;
+    /** 上下文压缩的摘要提示词；null = AgentScope 默认（必须含 {messages} 占位符） */
+    private final String compactionSummaryPrompt;
+    /** 显式的 AgentScope 状态库目录（非默认项目）；null = Harness 默认（~/.agentscope/state 或 agentscope.state.home） */
+    private final Path stateStoreDir;
 
     private volatile HarnessAgent harnessAgent;
+    /** shutdown 后为 true：不再构建 agent、不再接受 chat（防止被复活成僵尸 agent） */
+    private volatile boolean closed;
     private final AtomicReference<Subscription> currentSubscription = new AtomicReference<>();
-    /** 当前轮次的 future：chat 开始即登记，结束清除。cancelCurrent() 用它真正打断运行中的轮次 */
-    private final AtomicReference<CompletableFuture<String>> activeChatFuture = new AtomicReference<>();
+    /** 当前轮次：chat 开始即登记，结束清除。cancelCurrent()/shutdown() 用它真正打断运行中的轮次 */
+    private final AtomicReference<ChatRun> activeRun = new AtomicReference<>();
+
+    /**
+     * 一轮 chat 的取消控制。
+     *
+     * <p>致命缺陷回归（实测）：只 cancel 上游订阅时，Reactor 不会向下游发任何终止信号，
+     * {@code blockLast()} 永久挂死——停止/切项目/shutdown 都无法让 chat 返回，chatLock 也永不释放。
+     * 现在每轮的事件流都接 {@code takeUntilOther(cancelSignal)}：取消时发信号，
+     * takeUntilOther 负责取消上游并让下游 complete，blockLast 随即返回。
+     */
+    private static final class ChatRun {
+        final CompletableFuture<String> future = new CompletableFuture<>();
+        final reactor.core.publisher.Sinks.One<Boolean> cancelSignal = reactor.core.publisher.Sinks.one();
+        volatile boolean cancelled;
+
+        void cancel() {
+            cancelled = true;
+            cancelSignal.tryEmitValue(Boolean.TRUE);
+            future.cancel(true);
+        }
+
+        boolean isCancelled() {
+            return cancelled || future.isCancelled();
+        }
+    }
     /** 串行化 chat：同一 HarnessAgent 不能被并发驱动；用独立锁而不是 synchronized(this)，
      *  使 shutdown/resetSession 不必等待整轮对话结束（否则 EDT 上的设置操作会卡死）。 */
     private final java.util.concurrent.locks.ReentrantLock chatLock = new java.util.concurrent.locks.ReentrantLock();
@@ -141,6 +171,8 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
         this.stateWorkspacePath = builder.stateWorkspacePath;
         this.disableMemoryTools = builder.disableMemoryTools;
         this.disableMemoryHooks = builder.disableMemoryHooks;
+        this.compactionSummaryPrompt = builder.compactionSummaryPrompt;
+        this.stateStoreDir = builder.stateStoreDir;
     }
 
     /**
@@ -180,24 +212,22 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
      * @return true 表示有正在运行的轮次且已发出取消
      */
     public boolean cancelCurrent() {
-        boolean did = false;
-        Subscription sub = currentSubscription.get();
-        if (sub != null) {
-            sub.cancel();
-            did = true;
+        ChatRun run = activeRun.get();
+        if (run == null || run.future.isDone()) {
+            return false;
         }
-        CompletableFuture<String> f = activeChatFuture.getAndSet(null);
-        if (f != null && !f.isDone()) {
-            f.cancel(true);
-            did = true;
-        }
-        return did;
+        run.cancel();
+        return true;
     }
 
-    /** 当前是否有一轮 chat 正在运行（future 已登记未结束）。插话据此判定可投递。 */
+    /** 当前是否有一轮 chat 正在运行（已登记未结束）。插话据此判定可投递。 */
     public boolean isChatActive() {
-        CompletableFuture<String> f = activeChatFuture.get();
-        return f != null && !f.isDone();
+        ChatRun run = activeRun.get();
+        return run != null && !run.future.isDone();
+    }
+
+    public boolean isClosed() {
+        return closed;
     }
 
     /**
@@ -213,8 +243,14 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
     public StreamSession chat(List<com.ai.analyzer.agent.runtime.ChatMessage> messages,
                               String sessionId,
                               RuntimeEventListener listener) {
+        if (closed) {
+            throw new IllegalStateException("AgentScopeAgentRuntime 已关闭");
+        }
         chatLock.lock();
         try {
+            if (closed) {
+                throw new IllegalStateException("AgentScopeAgentRuntime 已关闭");
+            }
             return chatLocked(messages, sessionId, listener);
         } finally {
             chatLock.unlock();
@@ -224,19 +260,25 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
     private StreamSession chatLocked(List<com.ai.analyzer.agent.runtime.ChatMessage> messages,
                                      String sessionId,
                                      RuntimeEventListener listener) {
-        CompletableFuture<String> future = new CompletableFuture<>();
-        activeChatFuture.set(future);
+        ChatRun run = new ChatRun();
+        activeRun.set(run);
         try {
-            return chatLockedInner(messages, sessionId, listener, future);
+            return chatLockedInner(messages, sessionId, listener, run);
         } finally {
-            activeChatFuture.compareAndSet(future, null);
+            activeRun.compareAndSet(run, null);
+            currentSubscription.set(null);
+            // 每轮的工具缓冲都是轮内状态：取消/出错时未配对的条目不能泄漏到下一轮
+            toolCallArgBuffers.clear();
+            pendingToolArgs.clear();
+            toolResultBuffers.clear();
         }
     }
 
     private StreamSession chatLockedInner(List<com.ai.analyzer.agent.runtime.ChatMessage> messages,
                                           String sessionId,
                                           RuntimeEventListener listener,
-                                          CompletableFuture<String> future) {
+                                          ChatRun run) {
+        CompletableFuture<String> future = run.future;
         String userId = System.getProperty("user.name", "burp-user");
         // interject 需要 (userId, sessionId) 定位会话槽位
         currentInterjectSessionId = sessionId;
@@ -250,13 +292,7 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                 .userId(userId)
                 .build();
 
-        AgentScopeStreamSession session = new AgentScopeStreamSession(future, () -> {
-            Subscription sub = currentSubscription.get();
-            if (sub != null) {
-                sub.cancel();
-            }
-            future.cancel(true);
-        }, timeout());
+        AgentScopeStreamSession session = new AgentScopeStreamSession(future, run::cancel, timeout());
 
         try {
             // 清理该会话残留的挂起确认状态：上一次运行若在 ASKING 状态中途结束，
@@ -270,11 +306,11 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
             // 插话（interject）复用同一循环：本轮 INTERRUPTED 收尾后，把队列里的
             // 人类消息作为下一轮输入送入（AgentScope 不会替我们持久化它）。
             List<Msg> currentMessages = asMessages;
-            while (!future.isCancelled()) {
+            while (!run.isCancelled()) {
                 List<io.agentscope.core.message.ToolUseBlock> pendingConfirm = new java.util.ArrayList<>();
                 interjectConsumed = false;
                 reactor.core.publisher.Flux<AgentEvent> stream =
-                        buildEventStream(currentMessages, ctx, listener, future, pendingConfirm);
+                        buildEventStream(currentMessages, ctx, listener, run, pendingConfirm);
                 // blockLast(Duration) 内部直接调 timeout.toNanos()，传 null 会 NPE；
                 // 不限时时必须用无参重载（仍可经订阅取消打断）。
                 if (timeout() != null) {
@@ -283,7 +319,7 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                     stream.blockLast();
                 }
 
-                if (future.isCancelled()) {
+                if (run.isCancelled()) {
                     break;
                 }
 
@@ -333,7 +369,7 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
         } catch (Exception e) {
             // 用户/设置变更触发的取消不应作为错误上报（重复报错会误导用户）；
             // doOnError 已经上报过的异常也不再重复上报
-            if (!future.isCancelled() && !future.isDone()) {
+            if (!run.isCancelled() && !future.isDone()) {
                 listener.onEvent(RuntimeEvent.error(e));
                 listener.onError(e);
             }
@@ -388,10 +424,17 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
 
     @Override
     public void shutdown() {
+        closed = true;
+        // 先让在途轮次返回（takeUntilOther 信号），再关 agent
+        ChatRun run = activeRun.get();
+        if (run != null) {
+            run.cancel();
+        }
         Subscription sub = currentSubscription.getAndSet(null);
         if (sub != null) {
             sub.cancel();
         }
+        // 不取 agentBuildLock（构建可能很久，调用方可能是 EDT）；构建线程在发布前复查 closed
         HarnessAgent agent = harnessAgent;
         harnessAgent = null;
         if (agent != null) {
@@ -418,8 +461,56 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
     }
 
     /**
-     * 重置当前 Agent 会话上下文：释放并重建 agent（下一次请求会全新初始化），
-     * 从而清空对话历史、长期记忆与任何挂起状态。
+     * 删除某个会话的持久上下文（删除会话用）；其它会话不受影响。
+     *
+     * <p>实测 2.0.5 的落盘布局（userId = {@code user.name}）：
+     * <ul>
+     *   <li>状态库：{@code <stateStore>/<userId>/<sessionId>/agent_state.json}——状态库把 userId 当作
+     *       第一级键，所以这里按 (userId, sessionId) 删除（注意 chat 入口的挂起确认清理用的是
+     *       (agentId, sessionId)，对状态库是 no-op，那是刻意保留的：改成 userId 会每轮清空上下文）；</li>
+     *   <li>会话转录：{@code <harnessWs>/<userId>/agents/<agentName>/sessions/<sid>.jsonl|.log.jsonl}；</li>
+     *   <li>事件日志：{@code <harnessWs>/<userId>/default/<agentName>/<sid>/}。</li>
+     * </ul>
+     */
+    public boolean deleteSessionState(String sessionId) {
+        if (sessionId == null || sessionId.isBlank() || closed) return false;
+        if (sessionId.contains("/") || sessionId.contains("\\") || sessionId.contains("..")) return false;
+        boolean deleted = false;
+        String userId = System.getProperty("user.name", "burp-user");
+        try {
+            HarnessAgent agent = getOrCreateHarnessAgent();
+            io.agentscope.core.state.AgentStateStore store = agent.getStateStore();
+            if (store != null && store.exists(userId, sessionId)) {
+                store.delete(userId, sessionId);
+                deleted = true;
+            }
+            // 内存缓存里可能还留着该会话：清缓存，其余会话下次从状态库重新加载
+            try {
+                agent.clearStateCache();
+            } catch (Exception ignored) {
+            }
+        } catch (Exception e) {
+            DebugContext.log("AgentScopeAgentRuntime", "delete_session_state_failed",
+                    java.util.Map.of("error", String.valueOf(e.getMessage())));
+        }
+        Path harnessWs = resolveEffectiveWorkspace(stateWorkspacePath != null ? stateWorkspacePath : workspacePath)
+                .resolve(userId);
+        Path sessions = harnessWs.resolve("agents").resolve(agentName).resolve("sessions");
+        for (Path p : List.of(sessions.resolve(sessionId + ".jsonl"), sessions.resolve(sessionId + ".log.jsonl"),
+                harnessWs.resolve("default").resolve(agentName).resolve(sessionId))) {
+            if (Files.exists(p)) {
+                deleteRecursivelyQuietly(p);
+                deleted = true;
+            }
+        }
+        return deleted;
+    }
+
+    /**
+     * 清理本 agent 的全部持久状态与长期记忆（不可恢复，仅供「清空记忆」类操作）：
+     * 释放 agent 并删除 {@code .agents/<role>}（非侧栏）或侧栏的 MEMORY.md/memory/agents/&lt;name&gt;。
+     * <b>注意</b>：会删除该角色的所有会话转录；「新会话」只应换 sessionId，不要调用本方法。
+     * 调用后运行时进入关闭状态，调用方需重建。
      */
     public void resetSession() {
         // 官方状态清理 API（AgentScope 2.0.1+）：清掉 HarnessAgent 的内存状态缓存
@@ -514,8 +605,9 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
             List<Msg> messages,
             RuntimeContext ctx,
             RuntimeEventListener listener,
-            CompletableFuture<String> future,
+            ChatRun run,
             List<io.agentscope.core.message.ToolUseBlock> pendingConfirm) {
+        CompletableFuture<String> future = run.future;
 
         reactor.core.publisher.Flux<AgentEvent> flux;
         switch (mode) {
@@ -528,16 +620,25 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
 
         return flux
                 .doOnSubscribe(sub -> currentSubscription.set(sub))
-                .doOnNext(event -> dispatchAgentScopeEvent(event, listener, pendingConfirm))
+                .doOnNext(event -> {
+                    if (!run.isCancelled()) {
+                        dispatchAgentScopeEvent(event, listener, pendingConfirm);
+                    }
+                })
+                // 取消信号：取消上游并让下游 complete，blockLast 立即返回（见 ChatRun）
+                .takeUntilOther(run.cancelSignal.asMono())
                 .doOnComplete(() -> {
                     currentSubscription.set(null);
                     // HITL 暂停轮次也会 complete：只有没有待确认调用时才是整轮会话结束
-                    if (pendingConfirm.isEmpty()) {
+                    if (pendingConfirm.isEmpty() && !run.isCancelled()) {
                         listener.onComplete();
                     }
                 })
                 .doOnError(error -> {
                     currentSubscription.set(null);
+                    if (run.isCancelled()) {
+                        return;
+                    }
                     listener.onEvent(RuntimeEvent.error(error));
                     listener.onError(error);
                     future.completeExceptionally(error);
@@ -599,6 +700,10 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
             AppLogBuffer.tool("AgentScopeAgentRuntime",
                     e.getToolCallName() + " → " + (failed ? "失败" : "成功") + " (" + e.getState() + ")");
             StringBuilder outBuf = e.getToolCallId() != null ? toolResultBuffers.remove(e.getToolCallId()) : null;
+            if (e.getToolCallId() != null) {
+                pendingToolArgs.remove(e.getToolCallId());
+                toolCallArgBuffers.remove(e.getToolCallId());
+            }
             String output = outBuf != null ? outBuf.toString() : "";
             listener.onEvent(RuntimeEvent.toolEnd(e.getToolCallName(), output, failed, -1));
             DebugContext.log("AgentScopeAgentRuntime", "tool_end", Map.of("tool", e.getToolCallName(), "state", String.valueOf(e.getState())));
@@ -665,6 +770,7 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
      * 避免首次分析承担这部分一次性初始化。失败只记日志，后续仍会按需重新构建。
      */
     public void warmup() {
+        if (closed) return;
         try {
             getOrCreateHarnessAgent();
         } catch (Exception e) {
@@ -715,8 +821,13 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
     }
 
     private HarnessAgent getOrCreateHarnessAgent() {
-        if (harnessAgent == null) {
-            synchronized (agentBuildLock) {
+        HarnessAgent existing = harnessAgent;
+        if (existing != null) return existing;
+        synchronized (agentBuildLock) {
+            if (closed) {
+                throw new IllegalStateException("AgentScopeAgentRuntime 已关闭");
+            }
+            {
                 if (harnessAgent == null) {
                     var builder = HarnessAgent.builder()
                             .name(agentName)
@@ -774,6 +885,9 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                         compactionCfg.triggerTokens(triggerTokens)
                                 .keepTokens(keepTokens);
                     }
+                    if (compactionSummaryPrompt != null) {
+                        compactionCfg.summaryPrompt(compactionSummaryPrompt);
+                    }
                     builder.compaction(compactionCfg.build());
                     // 配置长期记忆（跨会话持久化）
                     builder.memory(MemoryConfig.defaults());
@@ -802,7 +916,8 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                     // 单工具执行超时，避免 MCP 或外部工具长时间无响应
                     builder.toolExecutionConfig(io.agentscope.core.model.ExecutionConfig.builder()
                             .timeout(java.time.Duration.ofSeconds(120))
-                            .maxAttempts(2)
+                            // 1 次：超时后重试会把有副作用的工具（发包/写文件/执行命令）再跑一遍（实测双跑）
+                            .maxAttempts(1)
                             .build());
                     // ReAct 循环单轮上限：不设置会用 AgentScope 默认的 10，
                     // 用满后 AgentScope 注入「停下来做总结」的指令，模型就半途收尾。
@@ -834,11 +949,24 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                     if (skillRepositories != null && !skillRepositories.isEmpty()) {
                         builder.skillRepositories(skillRepositories);
                     }
-                    harnessAgent = builder.build();
+                    if (stateStoreDir != null) {
+                        // 非默认项目：会话状态落在项目目录，项目之间、项目与旧默认位置互不可见
+                        builder.stateStore(new io.agentscope.core.state.JsonFileAgentStateStore(stateStoreDir));
+                    }
+                    HarnessAgent built = builder.build();
+                    if (closed) {
+                        // 构建期间被 shutdown：不发布（否则成为无人关闭的僵尸 agent）
+                        try {
+                            built.close();
+                        } catch (Exception ignored) {
+                        }
+                        throw new IllegalStateException("AgentScopeAgentRuntime 已关闭");
+                    }
+                    harnessAgent = built;
                 }
             }
+            return harnessAgent;
         }
-        return harnessAgent;
     }
 
     // ---- Message conversion ----
@@ -958,6 +1086,17 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
         private Path stateWorkspacePath;
         private boolean disableMemoryTools;
         private boolean disableMemoryHooks;
+        private String compactionSummaryPrompt;
+        private Path stateStoreDir;
+
+        /**
+         * AgentScope 会话状态库目录（{@code JsonFileAgentStateStore} 根）。null = Harness 默认位置。
+         * 非默认项目传 {@code <项目>/.agent-state/<agentName>}，使各项目的模型上下文互相隔离。
+         */
+        public Builder stateStoreDir(Path stateStoreDir) {
+            this.stateStoreDir = stateStoreDir;
+            return this;
+        }
 
         /**
          * 是否启用文件沙箱。关闭时文件工具可读写任意路径（{@code LocalFsMode.UNRESTRICTED}），
@@ -1072,6 +1211,12 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
         /** 禁用长期记忆工具（memory_save/search/get）；主动/整理 agent 使用 */
         public Builder disableMemoryTools() {
             this.disableMemoryTools = true;
+            return this;
+        }
+
+        /** 自定义压缩摘要提示词（需含 {messages}）；整理 agent 用它在压缩时保留循环状态 */
+        public Builder compactionSummaryPrompt(String prompt) {
+            this.compactionSummaryPrompt = prompt != null && prompt.contains("{messages}") ? prompt : null;
             return this;
         }
 

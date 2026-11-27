@@ -386,7 +386,7 @@ class PassiveScanManagerTest {
         @DisplayName("高危结果触发协作回调（被动 → 主动审计队列）")
         void high_risk_triggers_callback() throws Exception {
             PassiveScanApiClient mockClient = mock(PassiveScanApiClient.class);
-            when(mockClient.analyzeRequest(any(), any(), any()))
+            when(mockClient.analyzeRequest(any(), any(), any(), any()))
                     .thenReturn("## 风险等级: 高\n发现 SQL 注入风险");
             manager.setApiClient(mockClient);
 
@@ -411,7 +411,7 @@ class PassiveScanManagerTest {
         @DisplayName("低危结果不触发协作回调")
         void low_risk_does_not_trigger() throws Exception {
             PassiveScanApiClient mockClient = mock(PassiveScanApiClient.class);
-            when(mockClient.analyzeRequest(any(), any(), any()))
+            when(mockClient.analyzeRequest(any(), any(), any(), any()))
                     .thenReturn("## 风险等级: 低\n未发现明显风险");
             manager.setApiClient(mockClient);
 

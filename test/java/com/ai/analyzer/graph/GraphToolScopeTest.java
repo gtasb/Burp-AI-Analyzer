@@ -88,10 +88,7 @@ class GraphToolScopeTest {
     }
 
     private GraphStore freshStore() throws Exception {
-        GraphStore store = GraphStore.getInstance();
-        store.resetForTest();
         Path d = Files.createTempDirectory("graph-tool-scope-test");
-        store.setWorkplaceDirectory(d.toString());
-        return store;
+        return new GraphStore(d);
     }
 }

@@ -45,6 +45,27 @@ public class GraphSidebarPanel extends JPanel {
     private Node currentNode;
     private Long editingNoteId;
     private boolean loadingSelection;
+    /** 程序设置编辑框文本时置位，不算用户编辑。 */
+    private boolean settingEditorText;
+    /** 正在后台写库：期间禁止再编辑/保存/删除，保证写入顺序且编辑框内容与写入一致。 */
+    private boolean busy;
+    private volatile boolean disposed;
+
+    /**
+     * 未保存的笔记编辑（含它所属的 store/root/目标），由 EDT 维护；切项目时可在任意线程读取并写回原项目。
+     * null 表示没有未保存的修改。
+     */
+    private volatile Draft draft;
+    /** 最近一次后台写入，flushDraft 等它落盘，避免旧项目随后被关闭时丢写。 */
+    private volatile SwingWorker<String, Void> inflight;
+    private String editorBaseline = "";
+
+    /** 一份待写入的笔记。noteId 非空 = 编辑已有笔记；否则新增，target 为挂载节点（null = 站点级）。 */
+    record Draft(GraphStore store, String projectName, String rootId, Long noteId, Long target, String text) {
+    }
+
+    /** flushDraft 在 EDT 上最多等待写入完成的时间：只在有未保存修改时发生。 */
+    private static final long FLUSH_WAIT_MS = 1500;
 
     public GraphSidebarPanel(Runnable onGraphChanged) {
         this.onGraphChanged = onGraphChanged != null ? onGraphChanged : () -> {
@@ -129,10 +150,26 @@ public class GraphSidebarPanel extends JPanel {
             NoteItem item = noteList.getSelectedValue();
             if (item != null) {
                 editingNoteId = item.node().id();
-                noteEditor.setText(String.valueOf(item.node().prop("content")));
+                setEditorText(String.valueOf(item.node().prop("content")));
                 noteEditor.setCaretPosition(0);
-                deleteButton.setEnabled(true);
+                updateButtons();
                 updateHint();
+            }
+        });
+        noteEditor.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+            @Override
+            public void insertUpdate(javax.swing.event.DocumentEvent e) {
+                onEditorChanged();
+            }
+
+            @Override
+            public void removeUpdate(javax.swing.event.DocumentEvent e) {
+                onEditorChanged();
+            }
+
+            @Override
+            public void changedUpdate(javax.swing.event.DocumentEvent e) {
+                onEditorChanged();
             }
         });
 
@@ -192,8 +229,11 @@ public class GraphSidebarPanel extends JPanel {
     // ================= 数据入口 =================
 
     void setData(GraphViewerPanel.GraphData data) {
+        GraphViewerPanel.GraphData previous = this.data;
         this.data = data;
-        boolean stillPresent = currentNode != null && data != null
+        // 节点 id 只在同一个库里有意义：换了 store（切项目）就不是同一节点，哪怕 id 相同
+        boolean sameStore = previous != null && data != null && previous.store() == data.store();
+        boolean stillPresent = currentNode != null && sameStore
                 && data.nodes().stream().anyMatch(n -> n.id() == currentNode.id());
         if (!stillPresent) {
             currentNode = null;
@@ -206,7 +246,6 @@ public class GraphSidebarPanel extends JPanel {
         this.currentNode = node;
         renderDetail(node);
         refreshNoteList();
-        deleteButton.setEnabled(false);
     }
 
     /** 当前选中节点 id（刷新图谱后用于恢复选中），无选中时为 0。 */
@@ -224,8 +263,7 @@ public class GraphSidebarPanel extends JPanel {
         try {
             noteModel.clear();
             editingNoteId = null;
-            noteEditor.setText("");
-            deleteButton.setEnabled(false);
+            setEditorText("");
             if (data != null) {
                 for (Node n : data.notes()) {
                     if (onlyCurrent.isSelected() && currentNode != null && noteTarget(n) != currentNode.id()) {
@@ -238,6 +276,7 @@ public class GraphSidebarPanel extends JPanel {
             loadingSelection = false;
         }
         listCards.show(listCard, noteModel.isEmpty() ? "empty" : "list");
+        updateButtons();
         updateHint();
     }
 
@@ -271,54 +310,215 @@ public class GraphSidebarPanel extends JPanel {
     // ================= 写操作 =================
 
     private void startNewNote() {
+        if (busy) return;
         editingNoteId = null;
         noteList.clearSelection();
-        noteEditor.setText("");
-        deleteButton.setEnabled(false);
+        setEditorText("");
         noteStatus.setText(" ");
         noteEditor.requestFocusInWindow();
+        updateButtons();
         updateHint();
     }
 
+    private void setEditorText(String text) {
+        settingEditorText = true;
+        try {
+            noteEditor.setText(text);
+        } finally {
+            settingEditorText = false;
+        }
+        editorBaseline = text == null ? "" : text.trim();
+        draft = null;
+    }
+
+    /** 用户编辑：记录一份带 store 的草稿，切项目时据此写回原项目。 */
+    private void onEditorChanged() {
+        if (settingEditorText || busy) return;
+        draft = currentDraft(false);
+    }
+
+    /** 当前编辑框内容对应的写入；force=false 时内容未变则返回 null。 */
+    private Draft currentDraft(boolean force) {
+        GraphViewerPanel.GraphData d = data;
+        if (d == null || d.rootId().isBlank()) return null;
+        String text = noteEditor.getText() == null ? "" : noteEditor.getText().trim();
+        if (text.isEmpty() || (!force && text.equals(editorBaseline))) return null;
+        Long target = editingNoteId == null && currentNode != null ? currentNode.id() : null;
+        return new Draft(d.store(), d.projectName(), d.rootId(), editingNoteId, target, text);
+    }
+
+    private void updateButtons() {
+        saveButton.setEnabled(!busy);
+        newButton.setEnabled(!busy);
+        deleteButton.setEnabled(!busy && editingNoteId != null);
+        noteEditor.setEditable(!busy);
+    }
+
     private void saveNote() {
+        if (busy) return;
         if (data == null || data.rootId().isBlank()) {
             noteStatus.setText("请先选择站点");
             return;
         }
-        String content = noteEditor.getText() == null ? "" : noteEditor.getText().trim();
-        if (content.isEmpty()) {
+        Draft d = currentDraft(true);
+        if (d == null) {
             noteStatus.setText("内容为空");
             return;
         }
-        try {
-            if (editingNoteId != null) {
-                GraphStore.getInstance().updateNote(editingNoteId, content, "human");
-                noteStatus.setText("已保存");
-            } else {
-                Long target = currentNode == null ? null : currentNode.id();
-                GraphStore.NoteResult r = GraphStore.getInstance()
-                        .addNote(data.rootId(), target, content, "note", "human", "human");
-                noteStatus.setText(r.duplicate() ? "内容与已有笔记重复，未重复写入" : "已新增");
+        draft = null; // 已交给后台写入，切项目时不再重复写
+        noteStatus.setText("保存中…");
+        startWrite(d, true);
+    }
+
+    /**
+     * 在后台把一份草稿写回它所属的 store（不是当前项目）。可在任意线程调用。
+     *
+     * @param interactive true = 用户点了保存：完成后刷新同一项目的视图；false = 切项目时的自动写回
+     */
+    private SwingWorker<String, Void> startWrite(Draft d, boolean interactive) {
+        if (interactive) {
+            busy = true;
+            updateButtons();
+        }
+        SwingWorker<String, Void> worker = new SwingWorker<>() {
+            @Override
+            protected String doInBackground() {
+                if (d.noteId() != null) {
+                    d.store().updateNote(d.noteId(), d.text(), "human");
+                    return "已保存";
+                }
+                GraphStore.NoteResult r = d.store().addNote(d.rootId(), d.target(), d.text(), "note", "human", "human");
+                return r.duplicate() ? "内容与已有笔记重复，未重复写入" : "已新增";
             }
-            onGraphChanged.run();
-        } catch (Exception e) {
-            noteStatus.setText("保存失败: " + e.getMessage());
+
+            @Override
+            protected void done() {
+                if (inflight == this) inflight = null;
+                if (interactive) {
+                    busy = false;
+                    updateButtons();
+                }
+                boolean sameStore = data != null && data.store() == d.store();
+                try {
+                    String msg = get();
+                    if (disposed) return;
+                    if (sameStore) {
+                        noteStatus.setText(interactive ? msg : "未保存的笔记已写回");
+                        if (interactive) {
+                            editorBaseline = d.text();
+                            onGraphChanged.run();
+                        }
+                    } else {
+                        noteStatus.setText("未保存的笔记已写回项目「" + d.projectName() + "」");
+                    }
+                } catch (Exception ex) {
+                    String reason = rootMessage(ex);
+                    if (sameStore && !disposed) {
+                        // 仍在原项目：内容还在编辑框里，恢复为未保存草稿
+                        noteStatus.setText("保存失败: " + reason);
+                        if (d.text().equals(noteEditor.getText() == null ? "" : noteEditor.getText().trim())) {
+                            draft = d;
+                        }
+                    } else {
+                        showUnsavedText(d, reason);
+                    }
+                }
+            }
+        };
+        inflight = worker;
+        worker.execute();
+        return worker;
+    }
+
+    /**
+     * 把未保存的笔记写回它所属的项目，并等待落盘（最多 {@value #FLUSH_WAIT_MS} ms）。
+     * 由切换项目的监听在切换方线程上调用（此时旧库仍未关闭），也在 EDT 重置前再调用一次。
+     */
+    void flushDraft() {
+        Draft d = draft;
+        if (d != null) {
+            draft = null;
+            startWrite(d, false);
+        }
+        SwingWorker<String, Void> w = inflight;
+        if (w != null) {
+            try {
+                w.get(FLUSH_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+                // 超时或失败：done() 里会提示并保留文本
+            }
         }
     }
 
+    void dispose() {
+        disposed = true;
+    }
+
+    /** 原项目已关闭等原因写不回去时，把正文交给用户而不是静默丢弃。 */
+    private void showUnsavedText(Draft d, String reason) {
+        com.ai.analyzer.util.DebugContext.log("GraphSidebarPanel", "note_draft_unsaved",
+                Map.of("project", String.valueOf(d.projectName()), "error", String.valueOf(reason)));
+        if (disposed || GraphicsEnvironment.isHeadless()) return;
+        JTextArea area = new JTextArea(d.text(), 8, 40);
+        area.setLineWrap(true);
+        area.setWrapStyleWord(true);
+        area.setEditable(false);
+        JPanel panel = new JPanel(new BorderLayout(0, 6));
+        JLabel tip = new JLabel("笔记未能写回项目「" + d.projectName() + "」（" + reason + "），请复制保留：");
+        tip.putClientProperty("html.disable", Boolean.TRUE);
+        panel.add(tip, BorderLayout.NORTH);
+        panel.add(new JScrollPane(area), BorderLayout.CENTER);
+        JOptionPane pane = new JOptionPane(panel, JOptionPane.WARNING_MESSAGE);
+        JDialog dialog = pane.createDialog(SwingUtilities.getWindowAncestor(this), "未保存的笔记");
+        dialog.setModal(false);
+        dialog.setVisible(true);
+    }
+
+    private static String rootMessage(Throwable e) {
+        Throwable t = e;
+        while (t.getCause() != null && t.getCause() != t) t = t.getCause();
+        return t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+    }
+
     private void deleteNote() {
-        if (editingNoteId == null) return;
+        if (busy || editingNoteId == null || data == null) return;
+        // 先捕获：确认框是模态的，期间可能切项目
+        final GraphStore store = data.store();
+        final long noteId = editingNoteId;
         int choice = JOptionPane.showConfirmDialog(this, "删除这条笔记？该操作不可恢复。",
                 "删除笔记", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
         if (choice != JOptionPane.OK_OPTION) return;
-        try {
-            GraphStore.getInstance().deleteNote(editingNoteId);
-            editingNoteId = null;
-            noteStatus.setText("已删除");
-            onGraphChanged.run();
-        } catch (Exception e) {
-            noteStatus.setText("删除失败: " + e.getMessage());
-        }
+        busy = true;
+        updateButtons();
+        noteStatus.setText("删除中…");
+        new SwingWorker<Void, Void>() {
+            @Override
+            protected Void doInBackground() {
+                store.deleteNote(noteId);
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                busy = false;
+                boolean sameStore = data != null && data.store() == store;
+                try {
+                    get();
+                    if (sameStore) {
+                        if (editingNoteId != null && editingNoteId == noteId) {
+                            editingNoteId = null;
+                            setEditorText("");
+                        }
+                        noteStatus.setText("已删除");
+                        onGraphChanged.run();
+                    }
+                } catch (Exception ex) {
+                    if (sameStore) noteStatus.setText("删除失败: " + rootMessage(ex));
+                } finally {
+                    updateButtons();
+                }
+            }
+        }.execute();
     }
 
     // ================= 节点详情 =================

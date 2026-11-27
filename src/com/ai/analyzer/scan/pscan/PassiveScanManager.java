@@ -110,6 +110,50 @@ public class PassiveScanManager {
      */
     private BiConsumer<Integer, String> onStreamingChunk;
     
+    /** 当前项目来源；未设置时不区分项目（单测与旧调用方）。 */
+    private volatile java.util.function.Supplier<com.ai.analyzer.project.ProjectContext> projectSupplier = () -> null;
+
+    public void setProjectSupplier(java.util.function.Supplier<com.ai.analyzer.project.ProjectContext> supplier) {
+        this.projectSupplier = supplier != null ? supplier : () -> null;
+        if (apiClient != null) apiClient.setProjectSupplier(this.projectSupplier);
+    }
+
+    private com.ai.analyzer.project.ProjectContext currentProject() {
+        try {
+            return projectSupplier.get();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 去重/端点键按项目隔离：A 项目扫过的接口在 B 项目里仍要扫。 */
+    private static String scoped(com.ai.analyzer.project.ProjectContext ctx, String key) {
+        return ctx == null || key == null ? key : projectKey(ctx) + "|" + key;
+    }
+
+    /**
+     * 项目实例的键：不同工作区根下的默认项目 id 都是 "default"，只按 id 会让换根前后的去重/批次互相污染。
+     * 数据目录在同一时刻唯一对应一个打开的项目。
+     */
+    static String projectKey(com.ai.analyzer.project.ProjectContext ctx) {
+        return ctx.dataDir().toString();
+    }
+
+    /** 释放一个结果占用的全部去重键（批次要释放每个请求的键）。 */
+    private void releaseKeys(ScanResult r) {
+        try {
+            List<HttpRequestResponse> requests = r.isBatch() && r.getBatchRequests() != null
+                    ? r.getBatchRequests() : java.util.Collections.singletonList(r.getRequestResponse());
+            for (HttpRequestResponse rr : requests) {
+                if (rr != null) scannedKeys.remove(scoped(r.getProject(), RequestFingerprint.of(rr)));
+            }
+            if (r.getRequestResponse() != null) {
+                scannedKeys.remove(scoped(r.getProject(), r.getDeduplicationKey()));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     /**
      * 构造函数
      */
@@ -212,6 +256,7 @@ public class PassiveScanManager {
     }
     
     public void setApiClient(PassiveScanApiClient apiClient) {
+        if (apiClient != null) apiClient.setProjectSupplier(projectSupplier);
         this.apiClient = apiClient;
     }
     
@@ -510,6 +555,12 @@ public class PassiveScanManager {
      * 将请求放入扫描队列（生产者调用）
      */
     private void enqueueRequest(HttpRequestResponse requestResponse) {
+        // 流量在到达时就归属项目：之后切换项目不改变它写入哪个图谱、算进哪个项目的结果
+        final com.ai.analyzer.project.ProjectContext ctx = currentProject();
+        // 项目设定了目标范围时，范围外的流量既不入图也不扫描
+        if (ctx != null && !ctx.project().inScope(RequestFingerprint.hostOf(requestResponse))) {
+            return;
+        }
         // 资产图谱观测必须先于 L0 静态过滤：JS/CSS/source map 不送 LLM 扫描，
         // 但必须作为 RESOURCE 入图，用于前端指纹与接口推导。
         // 图片/字体/音视频/压缩包等静态二进制不产生有价值的图谱信息，直接跳过，
@@ -520,7 +571,9 @@ public class PassiveScanManager {
         if (graphRelevant && graphObservePending.incrementAndGet() <= GRAPH_OBSERVE_QUEUE_CAPACITY) {
             graphObserveExecutor.submit(() -> {
                 try {
-                    com.ai.analyzer.graph.GraphStore.getInstance().observe(requestResponse);
+                    if (ctx != null && !ctx.isClosed()) {
+                        ctx.graph().observe(requestResponse);
+                    }
                 } catch (Exception ignored) {
                 } finally {
                     graphObservePending.decrementAndGet();
@@ -545,14 +598,14 @@ public class PassiveScanManager {
 
         // L1 精确去重：method|host|path|规范化query|body摘要。
         // 参数值变化（id=1→id=2）不重复丢弃，保留 IDOR/逻辑漏洞探测信号。
-        String dedupeKey = RequestFingerprint.of(requestResponse);
+        String dedupeKey = scoped(ctx, RequestFingerprint.of(requestResponse));
         if (!scannedKeys.add(dedupeKey)) {
             return;
         }
 
         // L3 会话批次聚合：请求先进入会话窗口，满批次或窗口过期时打包为一次序列级分析。
         // 单请求在窗口空闲超时后也会以批次（1 个请求）形式提交，保证低流量场景不饿死。
-        SessionBatchCollector.Batch fullBatch = batchCollector.add(requestResponse);
+        SessionBatchCollector.Batch fullBatch = batchCollector.add(ctx, requestResponse);
         if (fullBatch != null) {
             submitBatch(fullBatch);
         }
@@ -588,6 +641,7 @@ public class PassiveScanManager {
         if (batch == null || batch.requests.isEmpty()) return;
         HttpRequestResponse primary = batch.requests.get(0);
         ScanResult result = new ScanResult(nextId.getAndIncrement(), primary, batch.requests);
+        result.setProject(batch.project);
 
         scanResults.add(result);
         totalCount.incrementAndGet();
@@ -608,6 +662,7 @@ public class PassiveScanManager {
         if (dropped) {
             logError("扫描队列已满，丢弃批次: " + result.getShortUrl());
             result.markError("队列已满");
+            releaseKeys(result); // 没扫成，之后再遇到应重新扫描
             // 已计入 total，必须同时计入 completed 并通知 UI，否则进度永远到不了 100%
             completedCount.incrementAndGet();
             notifyResultUpdated(result);
@@ -630,7 +685,11 @@ public class PassiveScanManager {
     private void scanRequest(ScanResult result) {
         try {
             // 标记为扫描中
-            result.markScanning();
+            if (!result.markScanning()) {
+                // 已结束（完成/出错/取消）或已跳过：不再发起分析，避免把终态改回"扫描中"
+                if (result.isSkipRequested()) finishSkipped(result);
+                return;
+            }
             notifyResultUpdated(result);
 
             // 入队后被用户跳过：不再发起 LLM 调用
@@ -656,8 +715,8 @@ public class PassiveScanManager {
                 }
             };
             String aiResponse = result.isBatch()
-                ? apiClient.analyzeBatch(result.getBatchRequests(), cancelFlag, streamHandler)
-                : apiClient.analyzeRequest(result.getRequestResponse(), cancelFlag, streamHandler);
+                ? apiClient.analyzeBatch(result.getBatchRequests(), cancelFlag, streamHandler, result.getProject())
+                : apiClient.analyzeRequest(result.getRequestResponse(), cancelFlag, streamHandler, result.getProject());
 
             // 检查是否已取消
             if (cancelFlag.get()) {
@@ -713,13 +772,17 @@ public class PassiveScanManager {
             return;
         }
         if (requests == null) return;
+        com.ai.analyzer.project.ProjectContext ctx = result.getProject();
+        if (ctx == null || ctx.isClosed()) return; // 项目已删除：结论不落到任何其他项目
+        // 唯一 sid：结果 id 在清空/重启后会从 1 重新分配，只用 id 会把新结论并进旧节点
+        String run = java.util.UUID.randomUUID().toString().substring(0, 8);
         int index = 0;
         for (HttpRequestResponse rr : requests) {
             try {
                 if (rr != null && rr.request() != null) {
-                    com.ai.analyzer.graph.GraphStore.getInstance().recordAnalysisFact(
+                    ctx.graph().recordAnalysisFact(
                             rr.request().method(), rr.request().url(),
-                            "scan #" + result.getId(), "scan-" + result.getId() + "-" + index);
+                            "scan #" + result.getId(), "scan-" + run + "-" + result.getId() + "-" + index);
                 }
             } catch (Exception ignored) {
                 // 图谱写入失败不影响扫描结果
@@ -834,8 +897,11 @@ public class PassiveScanManager {
         new Thread(() -> scanRequest(result), "pscan-direct-" + result.getId()).start();
     }
 
-    public ScanResult addRequest(HttpRequestResponse requestResponse) {        ScanResult result = new ScanResult(nextId.getAndIncrement(), requestResponse);
-        String dedupeKey = result.getDeduplicationKey();
+    public ScanResult addRequest(HttpRequestResponse requestResponse) {
+        ScanResult result = new ScanResult(nextId.getAndIncrement(), requestResponse);
+        com.ai.analyzer.project.ProjectContext ctx = currentProject();
+        result.setProject(ctx);
+        String dedupeKey = scoped(ctx, result.getDeduplicationKey());
         
         if (scannedKeys.contains(dedupeKey)) {
             logInfo("请求已存在，跳过: " + result.getShortUrl());
@@ -869,6 +935,7 @@ public class PassiveScanManager {
             }
             if (dropped) {
                 result.markError("队列已满");
+                releaseKeys(result);
                 completedCount.incrementAndGet();
                 notifyResultUpdated(result);
             } else if (onNewRequestQueued != null) {
@@ -907,7 +974,7 @@ public class PassiveScanManager {
             if (sessionKey != null && !sessionKey.endsWith("|anon")) {
                 priority += 1;
             }
-            String endpoint = endpointKey(req);
+            String endpoint = scoped(result.getProject(), endpointKey(req));
             if (endpoint != null && seenEndpoints.add(endpoint)) {
                 priority += 2; // 新端点优先
             }
@@ -940,7 +1007,9 @@ public class PassiveScanManager {
             return null;
         }
         ScanResult result = ScanResult.fromAuditIssue(nextId.getAndIncrement(), issue);
-        String dedupeKey = result.getDeduplicationKey();
+        com.ai.analyzer.project.ProjectContext ctx = currentProject();
+        result.setProject(ctx);
+        String dedupeKey = scoped(ctx, result.getDeduplicationKey());
         if (scannedKeys.contains(dedupeKey)) {
             logInfo("主动审计问题已存在，跳过: " + result.getShortUrl());
             return null;
@@ -977,13 +1046,7 @@ public class PassiveScanManager {
             }
         }
         if (removed == null) return;
-        try {
-            HttpRequestResponse rr = removed.getRequestResponse();
-            if (rr != null) {
-                scannedKeys.remove(RequestFingerprint.of(rr));
-            }
-        } catch (Exception ignored) {
-        }
+        releaseKeys(removed);
         totalCount.updateAndGet(v -> v > 0 ? v - 1 : 0);
         boolean finalized = removed.getAnalysisResult() != null
                 || removed.getErrorMessage() != null
@@ -995,7 +1058,45 @@ public class PassiveScanManager {
         updateStatus();
     }
 
-    public void clearResults() {        if (isRunning.get()) {
+    /** 只清某个项目的结果（扫描不停止，其余项目的结果保留）。 */
+    public void clearResults(com.ai.analyzer.project.ProjectContext project) {
+        List<ScanResult> removed = new ArrayList<>();
+        synchronized (scanResults) {
+            scanResults.removeIf(r -> {
+                if (r.getProject() != project) return false;
+                removed.add(r);
+                return true;
+            });
+        }
+        for (ScanResult r : removed) {
+            if (scanQueue.remove(r)) {
+                queuedCount.updateAndGet(v -> v > 0 ? v - 1 : 0);
+            }
+            boolean counted = !r.markCompletionCounted(); // 已计过完成的要扣回；未计的这里占位，消费者不会再计
+            r.requestSkip("项目结果已清空");
+            releaseKeys(r);
+            totalCount.updateAndGet(v -> v > 0 ? v - 1 : 0);
+            if (counted) completedCount.updateAndGet(v -> v > 0 ? v - 1 : 0);
+        }
+        if (project != null) {
+            String prefix = projectKey(project) + "|";
+            synchronized (seenEndpoints) {
+                seenEndpoints.removeIf(k -> k.startsWith(prefix));
+            }
+        }
+        // ID 不回收：迟到的回调仍带着旧 ID
+        updateStatus();
+    }
+
+    /** 某个项目的结果（按项目实例匹配）。 */
+    public List<ScanResult> getScanResults(com.ai.analyzer.project.ProjectContext project) {
+        synchronized (scanResults) {
+            return scanResults.stream().filter(r -> r.getProject() == project).toList();
+        }
+    }
+
+    public void clearResults() {
+        if (isRunning.get()) {
             stopPassiveScan();
         }
         
@@ -1006,7 +1107,7 @@ public class PassiveScanManager {
         completedCount.set(0);
         totalCount.set(0);
         queuedCount.set(0);
-        nextId.set(1);
+        // nextId 不归零：迟到的回调与流式缓冲仍带着旧 id，复用会串到新结果上
         rateLimitedCount.set(0);
         hostRateLimiter.reset();
         batchCollector.clear();

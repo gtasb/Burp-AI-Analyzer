@@ -76,6 +76,15 @@ public class HttpFormatter {
     }
 
     public static PromptPrepareResult prepareForPrompt(String httpContent, String cacheLabel) {
+        return prepareForPrompt(httpContent, cacheLabel, cacheDir);
+    }
+
+    /**
+     * 按调用方给定的缓存目录落盘超长报文（项目隔离：调用方传 {@code ProjectContext.cacheDir()}）。
+     * {@code targetCacheDir} 为 null 时退化为截断，不回落到全局目录。
+     */
+    public static PromptPrepareResult prepareForPrompt(String httpContent, String cacheLabel, Path targetCacheDir) {
+        Path cacheDir = targetCacheDir == null ? null : targetCacheDir.toAbsolutePath().normalize();
         if (httpContent == null || httpContent.isEmpty()) {
             return new PromptPrepareResult("", false, 0);
         }

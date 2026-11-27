@@ -3,6 +3,7 @@ package com.ai.analyzer.scan.pscan;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import com.ai.analyzer.core.AgentConfig.ApiProvider;
+import com.ai.analyzer.project.ProjectContext;
 import com.ai.analyzer.tools.CurlTools;
 import com.ai.analyzer.tools.WebSearchTools;
 import com.ai.analyzer.agent.mcpclient.CustomMcpConfig;
@@ -123,14 +124,19 @@ public class PassiveScanApiClient {
     private static final int DEFAULT_MODEL_CONCURRENCY = 3;
 
     // ========== AgentScope 运行时 ==========
-    private volatile ReActAgentRuntime agentScopeRuntime;
+    /**
+     * 每个项目一个运行时：图谱工具、文件读取根、shell 工作目录都绑定在项目上。
+     * 切换项目时旧项目的在途分析继续用自己的运行时，结果写回原项目。key 为项目 id（未绑定项目时为空串）。
+     */
+    private final java.util.Map<Object, ReActAgentRuntime> runtimes = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 未绑定项目时的键 */
+    private static final Object NO_PROJECT = new Object();
+    /** 未显式传项目时（旧调用方、预热）使用的项目来源。 */
+    private volatile java.util.function.Supplier<ProjectContext> projectSupplier = () -> null;
     /** 串行化运行时构建：默认 3 个消费者线程会同时触发首次初始化 */
     private final Object agentScopeInitLock = new Object();
     /** 设置变更代数：构建期间发生的 invalidate 会让新 runtime 作废 */
     private final java.util.concurrent.atomic.AtomicLong runtimeGeneration = new java.util.concurrent.atomic.AtomicLong();
-    private volatile Toolkit asToolkit;
-    /** 图谱笔记广播是否已订阅（避免运行时重建导致重复订阅） */
-    private volatile boolean noteBroadcastSubscribed;
     /** 模型并发预算：同一时间最多允许的并流 LLM 调用数（模型是稀缺资源，不是线程） */
     private final java.util.concurrent.Semaphore modelSemaphore =
             new java.util.concurrent.Semaphore(DEFAULT_MODEL_CONCURRENCY);
@@ -169,12 +175,41 @@ public class PassiveScanApiClient {
 
     private void invalidateAgentScopeRuntime() {
         runtimeGeneration.incrementAndGet();
-        ReActAgentRuntime old = agentScopeRuntime;
-        agentScopeRuntime = null;
-        asToolkit = null;
+        for (Object key : List.copyOf(runtimes.keySet())) {
+            ReActAgentRuntime old = runtimes.remove(key);
+            if (old != null) {
+                try { old.shutdown(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public void setProjectSupplier(java.util.function.Supplier<ProjectContext> supplier) {
+        this.projectSupplier = supplier != null ? supplier : () -> null;
+    }
+
+    /** 释放某个项目的运行时（项目元数据变更后提示词需重建，或项目已删除）。 */
+    public void releaseProject(ProjectContext ctx) {
+        ReActAgentRuntime old = runtimes.remove(keyOf(ctx));
         if (old != null) {
             try { old.shutdown(); } catch (Exception ignored) {}
         }
+        if (ctx != null) noteSubscribedProjects.remove(ctx);
+    }
+
+    /** 释放已关闭项目（删除/换工作区根）的运行时。 */
+    public void releaseClosedProjects() {
+        for (Object key : List.copyOf(runtimes.keySet())) {
+            if (key instanceof ProjectContext ctx && ctx.isClosed()) releaseProject(ctx);
+        }
+    }
+
+    private ProjectContext resolve(ProjectContext ctx) {
+        return ctx != null ? ctx : projectSupplier.get();
+    }
+
+    /** 按项目实例：换工作区根后新旧两个默认项目 id 相同，但不能共用绑定了旧图谱的运行时。 */
+    private static Object keyOf(ProjectContext ctx) {
+        return ctx == null ? NO_PROJECT : ctx;
     }
 
     // ========== 配置 Setter ==========
@@ -395,10 +430,7 @@ public class PassiveScanApiClient {
 
     public void setWorkplaceDirectoryPath(String workplaceDirectoryPath) {
         String normalized = workplaceDirectoryPath == null ? "" : workplaceDirectoryPath.trim();
-        normalized = normalizePath(normalized);
         boolean changed = !java.util.Objects.equals(this.workplaceDirectoryPath, normalized);
-        com.ai.analyzer.util.HttpFormatter.setWorkplaceDirectory(normalized);
-        com.ai.analyzer.graph.GraphStore.getInstance().setWorkplaceDirectory(normalized);
         this.workplaceDirectoryPath = normalized;
         // RestrictedReadTool / ShellExecTool 在构建时捕获了旧路径，必须重建 runtime，
         // 否则 .cache 落盘内容会被旧的 allowedRoot 拒绝，Agent 只能看到预览。
@@ -444,17 +476,28 @@ public class PassiveScanApiClient {
 
     // ========== AgentScope 运行时初始化 ==========
 
-    private void ensureAgentScopeInitialized() {
-        if (agentScopeRuntime != null) return;
+    private ReActAgentRuntime ensureAgentScopeInitialized(ProjectContext ctx) {
+        Object key = keyOf(ctx);
+        releaseClosedProjects();
+        ReActAgentRuntime existing = runtimes.get(key);
+        if (existing != null) return existing;
         synchronized (agentScopeInitLock) {
-            if (agentScopeRuntime != null) return;
+            existing = runtimes.get(key);
+            if (existing != null) return existing;
             long generation = runtimeGeneration.get();
-            ensureAgentScopeInitializedLocked();
-            if (generation != runtimeGeneration.get() && agentScopeRuntime != null) {
-                try { agentScopeRuntime.shutdown(); } catch (Exception ignored) {}
-                agentScopeRuntime = null;
-                asToolkit = null;
+            ReActAgentRuntime built = buildRuntime(ctx);
+            if (generation != runtimeGeneration.get() || (ctx != null && ctx.isClosed())) {
+                // 构建期间设置被修改或项目已删除：丢弃按旧配置构建的实例
+                try { built.shutdown(); } catch (Exception ignored) {}
+                throw new IllegalStateException("配置已变更或项目已关闭，请重试");
             }
+            runtimes.put(key, built);
+            if (ctx != null && ctx.isClosed()) {
+                // put 与项目关闭之间的窗口：不留绑定旧图谱的运行时
+                releaseProject(ctx);
+                throw new IllegalStateException("所属项目已关闭");
+            }
+            return built;
         }
     }
 
@@ -463,16 +506,16 @@ public class PassiveScanApiClient {
         if (apiKey == null || apiKey.isBlank()) {
             return;
         }
-        ensureAgentScopeInitialized();
-        ReActAgentRuntime runtime = agentScopeRuntime;
-        if (runtime != null) {
-            runtime.warmup();
+        try {
+            ensureAgentScopeInitialized(projectSupplier.get()).warmup();
+        } catch (Exception e) {
+            logDebug("被动侧预热失败: " + e.getMessage());
         }
     }
 
-    private void ensureAgentScopeInitializedLocked() {
-        if (agentScopeRuntime != null) return;
-
+    private ReActAgentRuntime buildRuntime(ProjectContext ctx) {
+        // 文件读取根与 shell 工作目录：项目目录（超长报文按项目落盘在 <项目>/.cache）
+        String projectDir = ctx != null ? ctx.dataDir().toString() : workplaceDirectoryPath;
         try {
             // 1. 创建 AgentScope Model
             io.agentscope.core.model.Model asModel = AgentScopeModelFactory.create(
@@ -487,7 +530,7 @@ public class PassiveScanApiClient {
                     apiProvider, apiUrl, model, isModelSearchEnabled()));
 
             // 2. 创建 Toolkit 并注册所有工具
-            asToolkit = new Toolkit();
+            Toolkit asToolkit = new Toolkit();
 
             // 注：文件系统工具（read_file/write_file/edit_file/grep/glob）与 Shell 工具
             // （execute_shell_command）由 Harness 原生提供（workspace 根约束、默认开启），
@@ -510,14 +553,16 @@ public class PassiveScanApiClient {
             asToolkit.registerTool(new com.ai.analyzer.tools.BrowserRenderTool());
 
             // 受限 read_file：回读工作区 .cache/ 落盘的超长 HTTP 报文（ReActAgent 无 Harness 原生文件工具）
-            asToolkit.registerTool(new com.ai.analyzer.tools.RestrictedReadTool(workplaceDirectoryPath));
+            asToolkit.registerTool(new com.ai.analyzer.tools.RestrictedReadTool(projectDir));
             logInfo("AgentScope RestrictedReadTool（受限 read_file）已注册");
 
             // 资产图谱（SQLite）：节点/边/证据 + 人类与 Agent 的笔记、节点评估
-            asToolkit.registerTool(new com.ai.analyzer.graph.GraphTool(
-                    com.ai.analyzer.graph.GraphStore.getInstance(), "passive-agent"));
-            ensureNoteBroadcastSubscribed();
-            logInfo("AgentScope GraphTool（资产图谱 + 笔记）已注册");
+            if (ctx != null) {
+                // 绑定到该项目的图谱：切换项目后在途分析仍写回原项目
+                asToolkit.registerTool(new com.ai.analyzer.graph.GraphTool(ctx.graph(), "passive-agent"));
+                ensureNoteBroadcastSubscribed(ctx);
+                logInfo("AgentScope GraphTool（资产图谱 + 笔记）已注册: 项目 " + ctx.project().name());
+            }
 
             // 注册 Burp 扩展工具（Intruder 发送 + 批量爆破）
             if (api != null) {
@@ -559,12 +604,12 @@ public class PassiveScanApiClient {
             }
 
             // 4. 构建系统提示词
-            String systemPrompt = buildSystemPrompt();
+            String systemPrompt = buildSystemPrompt() + projectPromptBlock(ctx);
 
             // 6. 创建每请求轻量 ReActAgent 运行时（被动扫描：无跨请求可变状态，隔离 + 信号量限并发）
             // CLI：ReActAgent 无内置 shell，启用时注册跨平台 ShellExecTool（内部按 OS 用 cmd.exe / sh）
             if (enableCliTool) {
-                asToolkit.registerTool(new com.ai.analyzer.tools.ShellExecTool(workplaceDirectoryPath));
+                asToolkit.registerTool(new com.ai.analyzer.tools.ShellExecTool(projectDir));
             }
             // Skills：启用时注入技能仓库，ReActAgent 自动将 SKILL.md 提示注入上下文
             var runtimeBuilder = ReActAgentRuntime.builder()
@@ -583,13 +628,11 @@ public class PassiveScanApiClient {
                     logError("Skills 技能仓库注入失败: " + e.getMessage());
                 }
             }
-            agentScopeRuntime = runtimeBuilder.build();
+            ReActAgentRuntime built = runtimeBuilder.build();
             logInfo("ReActAgentRuntime 已创建（被动扫描，每请求隔离 + 信号量限并发）");
-
+            return built;
         } catch (Exception e) {
             logError("AgentScope 运行时初始化失败: " + e.getMessage());
-            agentScopeRuntime = null;
-            asToolkit = null;
             throw new RuntimeException("AgentScope 运行时初始化失败", e);
         }
     }
@@ -746,13 +789,24 @@ public class PassiveScanApiClient {
 
     public String analyzeRequest(HttpRequestResponse requestResponse, AtomicBoolean cancelFlag,
             Consumer<String> onChunk) throws Exception {
+        return analyzeRequest(requestResponse, cancelFlag, onChunk, null);
+    }
+
+    /** @param project 任务所属项目（入队时捕获）；null 时取当前项目 */
+    public String analyzeRequest(HttpRequestResponse requestResponse, AtomicBoolean cancelFlag,
+            Consumer<String> onChunk, ProjectContext project) throws Exception {
+        final ProjectContext ctx = resolve(project);
+        // 先于任何落盘检查：已删除项目的排队请求不得重建 <项目>/.cache
+        if (ctx != null && ctx.isClosed()) {
+            throw new Exception("所属项目已删除，本次分析已放弃");
+        }
         if (requestResponse == null) {
             return "## 风险等级: 无\n请求为空，无法分析。";
         }
 
         if (com.ai.analyzer.util.TokenUsageTracker.sharedOverBudget()) {
             logDebug("Token 预算已用尽，跳过本次分析");
-            return "## 风险等级: 无\nToken 预算已用尽，本次分析已跳过。";
+            throw new Exception("Token 预算已用尽，本次分析未执行（不代表无风险）");
         }
 
         String url = "(unknown)";
@@ -768,11 +822,12 @@ public class PassiveScanApiClient {
 
         if (httpContent == null || httpContent.trim().isEmpty()) {
             logDebug("HTTP内容为空，跳过: " + url);
-            return "## 风险等级: 无\n请求内容为空，无法分析。";
+            throw new Exception("请求内容为空，无法分析");
         }
 
         HttpFormatter.PromptPrepareResult prepared =
-                HttpFormatter.prepareForPrompt(httpContent, "passive-http-content");
+                ctx != null ? HttpFormatter.prepareForPrompt(httpContent, "passive-http-content", ctx.cacheDir())
+                        : HttpFormatter.prepareForPrompt(httpContent, "passive-http-content");
         if (prepared.cached) {
             logDebug("HTTP内容过长已缓存: " + prepared.originalLength + " 字符，提示词仅含预览与 fileId");
         }
@@ -799,10 +854,11 @@ public class PassiveScanApiClient {
         }
 
         if (userContent == null || userContent.trim().isEmpty()) {
-            return "## 风险等级: 无\n无法构建有效的分析请求。";
+            throw new Exception("无法构建有效的分析请求");
         }
 
-        return doAgentScopeAnalysis(userContent, stableSessionId(domainOf(requestResponse)), cancelFlag, onChunk);
+        userContent += RiskLevelParser.OUTPUT_CONTRACT;
+        return doAgentScopeAnalysis(ctx, userContent, stableSessionId(ctx, domainOf(requestResponse)), cancelFlag, onChunk);
     }
 
     /**
@@ -812,16 +868,25 @@ public class PassiveScanApiClient {
      */
     public String analyzeBatch(List<HttpRequestResponse> batchRequests, AtomicBoolean cancelFlag,
             Consumer<String> onChunk) throws Exception {
+        return analyzeBatch(batchRequests, cancelFlag, onChunk, null);
+    }
+
+    public String analyzeBatch(List<HttpRequestResponse> batchRequests, AtomicBoolean cancelFlag,
+            Consumer<String> onChunk, ProjectContext project) throws Exception {
+        final ProjectContext ctx = resolve(project);
+        if (ctx != null && ctx.isClosed()) {
+            throw new Exception("所属项目已删除，本批次已放弃");
+        }
         if (batchRequests == null || batchRequests.size() < 2) {
             if (batchRequests != null && batchRequests.size() == 1) {
-                return analyzeRequest(batchRequests.get(0), cancelFlag, onChunk);
+                return analyzeRequest(batchRequests.get(0), cancelFlag, onChunk, ctx);
             }
             return "## 风险等级: 无\n批次为空，无法分析。";
         }
 
         // 预算闸门与单请求路径一致：批次是第 4 个消费点，跳过它会在预算耗尽后继续烧 token
         if (com.ai.analyzer.util.TokenUsageTracker.sharedOverBudget()) {
-            return "## 风险等级: 无\nToken 预算已用尽，本批次已跳过。请重置统计或提高预算。";
+            throw new Exception("Token 预算已用尽，本批次未分析（不代表无风险）。请重置统计或提高预算");
         }
 
         logDebug("开始会话批次分析: " + batchRequests.size() + " 个连续请求, 会话="
@@ -829,19 +894,19 @@ public class PassiveScanApiClient {
 
         String domain = domainOf(batchRequests.get(0));
         String userContent = buildBatchScanPrompt(batchRequests, domain, originOf(batchRequests.get(0)));
-        return doAgentScopeAnalysis(userContent, stableSessionId(domain), cancelFlag, onChunk);
+        return doAgentScopeAnalysis(ctx, userContent + RiskLevelParser.OUTPUT_CONTRACT,
+                stableSessionId(ctx, domain), cancelFlag, onChunk);
     }
 
     /**
      * 每请求轻量 ReActAgent 流式分析公共骨架：信号量限并发 + 发送 userContent，收集流式响应。
      */
-    private String doAgentScopeAnalysis(String userContent, String sessionId, AtomicBoolean cancelFlag,
-            Consumer<String> onChunk) throws Exception {
-        ensureAgentScopeInitialized();
-        ReActAgentRuntime runtime = agentScopeRuntime;
-        if (runtime == null) {
-            throw new Exception("AgentScope 运行时初始化失败，请检查API配置");
+    private String doAgentScopeAnalysis(ProjectContext ctx, String userContent, String sessionId,
+            AtomicBoolean cancelFlag, Consumer<String> onChunk) throws Exception {
+        if (ctx != null && ctx.isClosed()) {
+            throw new Exception("所属项目已删除，本次分析已放弃");
         }
+        ReActAgentRuntime runtime = ensureAgentScopeInitialized(ctx);
 
         // 模型并发预算：拿不到许可且被取消时直接退出，不发起 LLM 调用
         boolean acquired = acquireModelPermit(cancelFlag);
@@ -958,7 +1023,11 @@ public class PassiveScanApiClient {
             // 等待结果
             String result = futureResult.get(10, TimeUnit.MINUTES);
             logDebug("ReActAgent 分析完成，响应长度: " + (result != null ? result.length() : 0) + " 字符");
-            return result != null ? result : "## 风险等级: 无\nAgentScope 分析未返回结果。";
+            if (result == null || result.isBlank()) {
+                // 空回复不是"无风险"：记为错误，用户能看到并重试
+                throw new Exception("模型没有返回分析内容（可能被截断或过滤）");
+            }
+            return result;
         } finally {
             if (acquired) {
                 modelSemaphore.release();
@@ -976,8 +1045,7 @@ public class PassiveScanApiClient {
      * 会真正中断 LLM 调用与工具执行。
      */
     public void cancelInFlight() {
-        ReActAgentRuntime runtime = agentScopeRuntime;
-        if (runtime != null) {
+        for (ReActAgentRuntime runtime : runtimes.values()) {
             runtime.cancelAll();
         }
     }
@@ -1016,9 +1084,24 @@ public class PassiveScanApiClient {
     }
 
     /** 被动扫描稳定 sessionId：按域名稳定，避免每次分析都换 session 导致记忆/状态无法复用。 */
-    private static String stableSessionId(String domain) {
+    private static String stableSessionId(ProjectContext ctx, String domain) {
         String d = domain == null || domain.isEmpty() ? "unknown" : domain;
-        return "pscan-" + d.replaceAll("[^a-zA-Z0-9._-]", "_");
+        // 带上项目：同一站点在不同项目里的会话状态互不可见
+        String p = ctx == null || ctx.isDefault() ? "" : ctx.id() + "-";
+        return "pscan-" + p + d.replaceAll("[^a-zA-Z0-9._-]", "_");
+    }
+
+    /** 项目说明与目标范围；被动分析只在范围内的站点上主动测试。 */
+    static String projectPromptBlock(ProjectContext ctx) {
+        if (ctx == null) return "";
+        var p = ctx.project();
+        StringBuilder sb = new StringBuilder("\n# 当前项目\n项目名称: ").append(p.name()).append('\n');
+        if (!p.description().isEmpty()) sb.append("项目说明: ").append(p.description()).append('\n');
+        if (!p.scope().isEmpty()) {
+            sb.append("目标范围: ").append(String.join(", ", p.scope()))
+                    .append("（范围之外的主机禁止主动发送请求）\n");
+        }
+        return sb.toString();
     }
 
     public void clearContext() {
@@ -1031,12 +1114,14 @@ public class PassiveScanApiClient {
      * 其他 agent（含主动分析 agent 与人类）写入笔记后记录一条日志，
      * 正文由 agent 自行 graph_get_notes 拉取。
      */
-    private void ensureNoteBroadcastSubscribed() {
-        if (noteBroadcastSubscribed) return;
-        noteBroadcastSubscribed = true;
+    private final java.util.Set<ProjectContext> noteSubscribedProjects = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private void ensureNoteBroadcastSubscribed(ProjectContext ctx) {
+        if (!noteSubscribedProjects.add(ctx)) return;
         try {
-            com.ai.analyzer.graph.GraphStore.getInstance().subscribeNotes(note ->
-                    logInfo("图谱笔记更新: root=" + note.rootId()
+            String name = ctx.project().name();
+            ctx.graph().subscribeNotes(note ->
+                    logInfo("图谱笔记更新[" + name + "]: root=" + note.rootId()
                             + " v" + com.ai.analyzer.graph.GraphDatabase.noteVersion(note)
                             + " author=" + note.prop("author")));
         } catch (Exception e) {
@@ -1177,20 +1262,4 @@ public class PassiveScanApiClient {
                 .replace("\"", "&quot;").replace("'", "&#39;");
     }
 
-    private static String normalizePath(String path) {
-        if (path == null || path.isEmpty()) return path;
-        if (!System.getProperty("os.name").toLowerCase().contains("win")) return path;
-        if (!path.contains(" ")) return path;
-        try {
-            new java.io.File(path).mkdirs();
-            Process p = new ProcessBuilder("cmd.exe", "/c", "for %I in (\"" + path + "\") do @echo %~sI")
-                    .redirectErrorStream(true)
-                    .start();
-            String shortPath = new String(p.getInputStream().readAllBytes(),
-                    java.nio.charset.StandardCharsets.UTF_8).trim();
-            p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
-            if (!shortPath.isEmpty() && !shortPath.contains(" ")) return shortPath;
-        } catch (Exception ignored) { }
-        return path;
-    }
 }

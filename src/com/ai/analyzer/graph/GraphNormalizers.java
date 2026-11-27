@@ -74,25 +74,59 @@ public final class GraphNormalizers {
             for (String part : query.split("&")) {
                 int eq = part.indexOf('=');
                 String name = eq >= 0 ? part.substring(0, eq) : part;
-                if (!name.isEmpty()) {
-                    params.add(new Param(decode(name), "query"));
-                }
+                addParam(params, decode(name), "query");
             }
         }
-        if (body != null && !body.isBlank() && (body.contains("=") || body.startsWith("{"))) {
-            // 表单体：a=1&b=2
-            if (!body.trim().startsWith("{")) {
-                for (String part : body.split("&")) {
-                    int eq = part.indexOf('=');
-                    String name = eq >= 0 ? part.substring(0, eq) : part;
-                    if (!name.isEmpty()) {
-                        params.add(new Param(decode(name), "body"));
-                    }
-                }
-            }
-        }
+        parseBodyParams(body, params);
         return new ParsedRequest(origin, scheme, host.equals("unknown") ? "" : host, port,
                 m, normalizePath(path), dedupeParams(params));
+    }
+
+    /** 参数名长度上限：超长的“名字”几乎一定是误解析出的正文片段。 */
+    static final int MAX_PARAM_NAME = 128;
+    /** 表单体首个键值对的形态；XML/HTML/二进制/纯文本不会以它开头。 */
+    private static final java.util.regex.Pattern FORM_START =
+            java.util.regex.Pattern.compile("^[\\w.%\\[\\]+-]+=");
+    private static final java.util.regex.Pattern FORM_NAME =
+            java.util.regex.Pattern.compile("^[\\w.%\\[\\]+-]+$");
+    private static final java.util.regex.Pattern MULTIPART_NAME = java.util.regex.Pattern.compile(
+            "(?im)^content-disposition:[^\\r\\n]*?;\\s*name=\"([^\"\\r\\n]*)\"");
+
+    /**
+     * 请求体参数：只解析 x-www-form-urlencoded 形态的正文；multipart 按 part 提取 name="..."；
+     * JSON（以 { 或 [ 开头）保持旧行为不拆参数；XML/二进制/其他正文一律不解析
+     * （旧实现把任何含 '=' 的正文都按 k=v 拆，留下包含正文片段的垃圾 PARAMETER 节点）。
+     */
+    private static void parseBodyParams(String body, List<Param> params) {
+        if (body == null || body.isBlank()) return;
+        String t = body.strip();
+        if (t.startsWith("{") || t.startsWith("[")) return; // JSON
+        if (t.startsWith("--")
+                && t.toLowerCase(java.util.Locale.ROOT).contains("content-disposition:")) {
+            java.util.regex.Matcher mm = MULTIPART_NAME.matcher(t);
+            while (mm.find()) {
+                addParam(params, mm.group(1), "body");
+            }
+            return;
+        }
+        if (!FORM_START.matcher(t).find() || t.indexOf('\n') >= 0 || t.indexOf('\r') >= 0) return;
+        for (String part : t.split("&")) {
+            int eq = part.indexOf('=');
+            String raw = eq >= 0 ? part.substring(0, eq) : part;
+            if (!FORM_NAME.matcher(raw).matches()) continue;
+            addParam(params, decode(raw), "body");
+        }
+    }
+
+    private static void addParam(List<Param> params, String name, String location) {
+        if (name == null) return;
+        String n = name.trim();
+        if (n.isEmpty() || n.length() > MAX_PARAM_NAME) return;
+        // 控制字符/换行说明是正文片段而不是参数名
+        for (int i = 0; i < n.length(); i++) {
+            if (Character.isISOControl(n.charAt(i))) return;
+        }
+        params.add(new Param(n, location));
     }
 
     private static List<Param> dedupeParams(List<Param> params) {

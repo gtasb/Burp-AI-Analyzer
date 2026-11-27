@@ -58,8 +58,27 @@ public class ReActAgentRuntime implements AgentRuntime {
     private final long chatTimeoutMs;
     private final int maxIters;
     private final List<io.agentscope.core.skill.repository.AgentSkillRepository> skillRepositories;
-    /** 正在执行的订阅（被动侧多请求并发）；stop 时可被外部取消，真正中断 LLM/工具调用。 */
-    private final java.util.Set<Subscription> activeSubscriptions = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /**
+     * 在途的 chat（被动侧多请求并发）。cancelAll/shutdown 对每个发取消信号。
+     *
+     * <p>致命缺陷回归（实测）：旧实现只 cancel 上游订阅，Reactor 不会向下游发终止信号，
+     * {@code blockLast()} 永久挂死——agent 线程卡住、调用方的信号量许可永不归还。
+     * 现在每个 chat 的事件流都接 {@code takeUntilOther(cancelSignal)}，取消时下游立即 complete。
+     */
+    private final java.util.Set<ChatRun> activeRuns = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** shutdown 后为 true：chat 立即抛异常返回 */
+    private volatile boolean closed;
+
+    private static final class ChatRun {
+        final CompletableFuture<String> future = new CompletableFuture<>();
+        final reactor.core.publisher.Sinks.One<Boolean> cancelSignal = reactor.core.publisher.Sinks.one();
+        volatile boolean cancelled;
+
+        void cancel() {
+            cancelled = true;
+            cancelSignal.tryEmitValue(Boolean.TRUE);
+        }
+    }
 
     private ReActAgentRuntime(Builder builder) {
         this.agentName = builder.agentName;
@@ -85,7 +104,8 @@ public class ReActAgentRuntime implements AgentRuntime {
                 .conflictPolicy(io.agentscope.core.state.ConflictPolicy.OVERWRITE)
                 .toolExecutionConfig(ExecutionConfig.builder()
                         .timeout(Duration.ofSeconds(120))
-                        .maxAttempts(2)
+                        // 1 次：超时重试会把有副作用的工具（发包/写文件/执行命令）再跑一遍（实测双跑）
+                        .maxAttempts(1)
                         .build());
         if (systemPrompt != null && !systemPrompt.isEmpty()) {
             builder.sysPrompt(systemPrompt);
@@ -101,6 +121,7 @@ public class ReActAgentRuntime implements AgentRuntime {
      * 从「第一次被动扫描」挪到插件加载后的后台线程。
      */
     public void warmup() {
+        if (closed) return;
         try (ReActAgent ignored = buildAgent()) {
             // 只为触发初始化
         } catch (Exception e) {
@@ -116,7 +137,11 @@ public class ReActAgentRuntime implements AgentRuntime {
 
     @Override
     public StreamSession chat(List<ChatMessage> messages, String sessionId, RuntimeEventListener listener) {
-        CompletableFuture<String> future = new CompletableFuture<>();
+        if (closed) {
+            throw new IllegalStateException("ReActAgentRuntime 已关闭");
+        }
+        ChatRun run = new ChatRun();
+        CompletableFuture<String> future = run.future;
         String userId = System.getProperty("user.name", "burp-user");
         List<Msg> asMessages = AgentScopeAgentRuntime.toAgentScopeMessages(messages);
         RuntimeContext ctx = RuntimeContext.builder()
@@ -124,33 +149,28 @@ public class ReActAgentRuntime implements AgentRuntime {
                 .userId(userId)
                 .build();
 
-        AtomicReference<Subscription> subRef = new AtomicReference<>();
-        StreamSession session = new ReactiveStreamSession(future, () -> {
-            Subscription s = subRef.get();
-            if (s != null) {
-                s.cancel();
-            }
-            future.cancel(true);
-        }, timeout());
+        StreamSession session = new ReactiveStreamSession(future, run::cancel, timeout());
+        activeRuns.add(run);
+        if (closed) {
+            // 与 shutdown 竞态：shutdown 可能已遍历完 activeRuns
+            run.cancel();
+        }
 
         try {
             // 每请求一个 agent，用后即关（AutoCloseable）
             try (ReActAgent agent = buildAgent()) {
                 reactor.core.publisher.Flux<AgentEvent> stream =
                         agent.streamEvents(asMessages, ctx)
-                                .doOnSubscribe(sub -> {
-                                    subRef.set(sub);
-                                    activeSubscriptions.add(sub);
+                                .doOnNext(event -> {
+                                    if (!run.cancelled) translate(event, listener);
                                 })
-                                .doOnNext(event -> translate(event, listener))
+                                // 取消信号：取消上游并让下游 complete，blockLast 立即返回
+                                .takeUntilOther(run.cancelSignal.asMono())
                                 .doOnComplete(() -> {
-                                    Subscription sub = subRef.getAndSet(null);
-                                    if (sub != null) activeSubscriptions.remove(sub);
-                                    listener.onComplete();
+                                    if (!run.cancelled) listener.onComplete();
                                 })
                                 .doOnError(error -> {
-                                    Subscription sub = subRef.getAndSet(null);
-                                    if (sub != null) activeSubscriptions.remove(sub);
+                                    if (run.cancelled) return;
                                     listener.onEvent(RuntimeEvent.error(error));
                                     listener.onError(error);
                                     future.completeExceptionally(error);
@@ -163,33 +183,62 @@ public class ReActAgentRuntime implements AgentRuntime {
                     stream.blockLast();
                 }
             }
-            future.complete(null);
-        } catch (Exception e) {
-            // doOnError 已经把同一个异常上报并 completeExceptionally，这里不要重复上报
-            if (!future.isDone()) {
-                listener.onEvent(RuntimeEvent.error(e));
-                listener.onError(e);
+            if (run.cancelled) {
+                // 取消（cancelAll/shutdown/session.cancel）：按契约回调 onError(CancellationException)
+                java.util.concurrent.CancellationException ce =
+                        new java.util.concurrent.CancellationException("分析已取消");
+                if (!future.isDone()) {
+                    listener.onError(ce);
+                }
+                future.cancel(true);
+            } else {
+                future.complete(null);
             }
-            future.completeExceptionally(e);
+        } catch (Exception e) {
+            if (run.cancelled) {
+                if (!future.isDone()) {
+                    listener.onError(new java.util.concurrent.CancellationException("分析已取消"));
+                }
+                future.cancel(true);
+            } else {
+                // doOnError 已经把同一个异常上报并 completeExceptionally，这里不要重复上报
+                if (!future.isDone()) {
+                    listener.onEvent(RuntimeEvent.error(e));
+                    listener.onError(e);
+                }
+                future.completeExceptionally(e);
+            }
+        } finally {
+            activeRuns.remove(run);
         }
 
         return session;
     }
 
+    /** 关闭：取消全部在途 chat，之后 chat 立即抛 {@link IllegalStateException}。 */
     @Override
     public void shutdown() {
+        closed = true;
         cancelAll();
     }
 
-    /** 取消所有在途订阅：停止被动扫描时真正中断 LLM 调用与工具执行，而不是只丢弃事件。 */
+    public boolean isClosed() {
+        return closed;
+    }
+
+    /** 取消所有在途 chat：每个 chat() 都会及时返回并回调 onError(CancellationException)。 */
     public void cancelAll() {
-        for (Subscription sub : activeSubscriptions) {
+        for (ChatRun run : activeRuns) {
             try {
-                sub.cancel();
+                run.cancel();
             } catch (Exception ignored) {
             }
         }
-        activeSubscriptions.clear();
+    }
+
+    /** 在途 chat 数（测试/诊断用）。 */
+    public int activeChatCount() {
+        return activeRuns.size();
     }
 
     /** 将 AgentScope 类型化事件翻译为 UI/扫描管理器关注的 {@link RuntimeEvent}。 */

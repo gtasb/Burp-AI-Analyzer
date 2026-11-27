@@ -110,3 +110,6 @@ TODO.md
 TODO2.md
 .agentscope/
 ui-test-screenshots/
+
+# 插件在工作目录保存的设置（含 API Key）
+ai_analyzer_settings.dat

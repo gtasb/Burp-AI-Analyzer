@@ -53,13 +53,54 @@ public class GraphDatabase implements AutoCloseable {
             parent.mkdirs();
         }
         this.conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
-        try (Statement st = conn.createStatement()) {
-            st.execute("PRAGMA journal_mode=WAL");
-            st.execute("PRAGMA busy_timeout=5000");
-            st.execute("PRAGMA foreign_keys=ON");
+        try {
+            try (Statement st = conn.createStatement()) {
+                st.execute("PRAGMA busy_timeout=5000");
+                st.execute("PRAGMA journal_mode=WAL");
+                st.execute("PRAGMA foreign_keys=ON");
+            }
+            createSchema();
+            repairCorruptEdgesOnce();
+        } catch (SQLException | RuntimeException e) {
+            // 初始化失败也要释放句柄：否则 Windows 下项目目录无法移动/删除
+            try {
+                conn.close();
+            } catch (SQLException ignored) {
+            }
+            throw e;
         }
-        createSchema();
-        repairCorruptEdges();
+    }
+
+    /**
+     * PRAGMA user_version：1 = 历史脏边修复已完成（旧版，先删边后删孤儿参数，会留下悬空边）；
+     * 2 = 修正后的修复（先删孤儿参数再删边）+ 证据去重。v1 库会再跑一次修正后的修复。
+     */
+    static final int SCHEMA_REPAIRED_VERSION = 2;
+
+    /** 修复只需跑一次：切项目会频繁开库，大库每次全表扫描代价太高。 */
+    private void repairCorruptEdgesOnce() throws SQLException {
+        int version;
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("PRAGMA user_version")) {
+            version = rs.next() ? rs.getInt(1) : 0;
+        }
+        if (version >= SCHEMA_REPAIRED_VERSION) {
+            return;
+        }
+        boolean auto = conn.getAutoCommit();
+        conn.setAutoCommit(false);
+        try {
+            repairCorruptEdges();
+            dedupeEvidence();
+            try (Statement st = conn.createStatement()) {
+                st.execute("PRAGMA user_version=" + SCHEMA_REPAIRED_VERSION);
+            }
+            conn.commit();
+        } catch (SQLException | RuntimeException e) {
+            conn.rollback();
+            throw e;
+        } finally {
+            conn.setAutoCommit(auto);
+        }
     }
 
     /**
@@ -73,12 +114,7 @@ public class GraphDatabase implements AutoCloseable {
         int deletedEdges;
         int deletedParams;
         try (Statement st = conn.createStatement()) {
-            deletedEdges = st.executeUpdate("""
-                    DELETE FROM graph_edges
-                    WHERE source_node_id = target_node_id
-                       OR source_node_id NOT IN (SELECT id FROM graph_nodes WHERE root_id = graph_edges.root_id)
-                       OR target_node_id NOT IN (SELECT id FROM graph_nodes WHERE root_id = graph_edges.root_id)
-                    """);
+            // 顺序很重要：先删孤儿参数，再删边——反过来会留下指向已删参数的悬空边。
             // 参数节点的 canonical key 形如 "<interfaceId>|location|name"。旧 id 错误会让 key
             // 指向别的 root 的节点，留下永远挂不上的孤儿参数；下次观测会按正确 id 重建。
             deletedParams = st.executeUpdate("""
@@ -93,11 +129,74 @@ public class GraphDatabase implements AutoCloseable {
                                                 instr(graph_nodes.canonical_key, '|') - 1) AS INTEGER)
                       )
                     """);
+            deletedEdges = st.executeUpdate("""
+                    DELETE FROM graph_edges
+                    WHERE source_node_id = target_node_id
+                       OR NOT EXISTS (SELECT 1 FROM graph_nodes n
+                                      WHERE n.id = graph_edges.source_node_id AND n.root_id = graph_edges.root_id)
+                       OR NOT EXISTS (SELECT 1 FROM graph_nodes n
+                                      WHERE n.id = graph_edges.target_node_id AND n.root_id = graph_edges.root_id)
+                    """);
+            // 已删节点的证据行一并清理
+            st.executeUpdate("""
+                    DELETE FROM graph_evidence
+                    WHERE node_id IS NOT NULL
+                      AND NOT EXISTS (SELECT 1 FROM graph_nodes n WHERE n.id = graph_evidence.node_id)
+                    """);
         }
         if (deletedEdges > 0 || deletedParams > 0) {
             com.ai.analyzer.util.DebugContext.log("GraphDatabase", "corrupt_graph_data_removed",
                     java.util.Map.of("edges", String.valueOf(deletedEdges),
                             "parameters", String.valueOf(deletedParams), "db", dbPath));
+        }
+    }
+
+    /** 历史库里同一 (root,node,source_type,summary) 的证据每次观测一行；只保留最新一行。 */
+    private void dedupeEvidence() throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.executeUpdate("""
+                    DELETE FROM graph_evidence WHERE id NOT IN (
+                      SELECT MAX(id) FROM graph_evidence GROUP BY root_id, node_id, source_type, summary)
+                    """);
+        }
+    }
+
+    /**
+     * 在一个事务内执行多步写入（同一把对象锁内，其他线程的写不会插进来）。
+     * 已在事务中时直接执行（可嵌套）；异常回滚整个事务，不会留下半截写入。
+     */
+    public synchronized <T> T inTransaction(java.util.function.Supplier<T> work) {
+        boolean outer;
+        try {
+            outer = conn.getAutoCommit();
+        } catch (SQLException e) {
+            throw failure("transaction begin failed: " + e.getMessage(), e);
+        }
+        if (!outer) {
+            return work.get();
+        }
+        try {
+            conn.setAutoCommit(false);
+        } catch (SQLException e) {
+            throw failure("transaction begin failed: " + e.getMessage(), e);
+        }
+        boolean ok = false;
+        try {
+            T result = work.get();
+            conn.commit();
+            ok = true;
+            return result;
+        } catch (SQLException e) {
+            throw failure("transaction commit failed: " + e.getMessage(), e);
+        } finally {
+            try {
+                if (!ok) conn.rollback();
+            } catch (SQLException ignored) {
+            }
+            try {
+                conn.setAutoCommit(true);
+            } catch (SQLException ignored) {
+            }
         }
     }
 
@@ -158,6 +257,20 @@ public class GraphDatabase implements AutoCloseable {
                       metadata TEXT,
                       created_at TEXT
                     )""");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_evidence_node ON graph_evidence(node_id, source_type)");
+        }
+        // 证据去重后用 hits 计数（旧库补列；列已存在时 SQLite 报 duplicate column，忽略）
+        boolean hasHits = false;
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA table_info(graph_evidence)")) {
+            while (rs.next()) {
+                if ("hits".equalsIgnoreCase(rs.getString("name"))) hasHits = true;
+            }
+        }
+        if (!hasHits) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("ALTER TABLE graph_evidence ADD COLUMN hits INTEGER NOT NULL DEFAULT 1");
+            }
         }
     }
 
@@ -191,14 +304,14 @@ public class GraphDatabase implements AutoCloseable {
             ps.setString(1, origin);
             ps.setString(2, origin);
             ps.setString(3, scheme);
-            ps.setString(4, host);
+            ps.setString(4, host == null ? null : host.toLowerCase(java.util.Locale.ROOT));
             ps.setInt(5, port);
             ps.setString(6, t);
             ps.setString(7, t);
             ps.executeUpdate();
             return origin;
         } catch (SQLException e) {
-            throw new IllegalStateException("ensureRoot failed: " + e.getMessage(), e);
+            throw failure("ensureRoot failed: " + e.getMessage(), e);
         }
     }
 
@@ -210,7 +323,39 @@ public class GraphDatabase implements AutoCloseable {
                 out.add(rs.getString(1));
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("listRoots failed: " + e.getMessage(), e);
+            throw failure("listRoots failed: " + e.getMessage(), e);
+        }
+        return out;
+    }
+
+    /** root 是否已建档（graph_roots 有行）。 */
+    public synchronized boolean rootExists(String origin) {
+        if (origin == null) return false;
+        try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM graph_roots WHERE origin=?")) {
+            ps.setString(1, origin);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw failure("rootExists failed: " + e.getMessage(), e);
+        }
+    }
+
+    /** 按 host（小写）与可选端口找已建档的 root，https:443 优先，其次 http:80，再按建档时间。 */
+    public synchronized List<String> rootsForHost(String host, Integer port) {
+        List<String> out = new ArrayList<>();
+        if (host == null || host.isBlank()) return out;
+        String sql = "SELECT origin FROM graph_roots WHERE lower(host)=?" + (port != null ? " AND port=?" : "")
+                + " ORDER BY CASE WHEN scheme='https' AND port=443 THEN 0"
+                + " WHEN scheme='http' AND port=80 THEN 1 ELSE 2 END, created_at ASC";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, host.toLowerCase(java.util.Locale.ROOT));
+            if (port != null) ps.setInt(2, port);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(rs.getString(1));
+            }
+        } catch (SQLException e) {
+            throw failure("rootsForHost failed: " + e.getMessage(), e);
         }
         return out;
     }
@@ -267,7 +412,7 @@ public class GraphDatabase implements AutoCloseable {
             }
             return id > 0 ? getNode(id) : null;
         } catch (SQLException e) {
-            throw new IllegalStateException("upsertNode failed: " + e.getMessage(), e);
+            throw failure("upsertNode failed: " + e.getMessage(), e);
         }
     }
 
@@ -278,7 +423,7 @@ public class GraphDatabase implements AutoCloseable {
                 return rs.next() ? readNode(rs) : null;
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("getNode failed: " + e.getMessage(), e);
+            throw failure("getNode failed: " + e.getMessage(), e);
         }
     }
 
@@ -292,7 +437,7 @@ public class GraphDatabase implements AutoCloseable {
                 return rs.next() ? readNode(rs) : null;
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("getNodeByCanonical failed: " + e.getMessage(), e);
+            throw failure("getNodeByCanonical failed: " + e.getMessage(), e);
         }
     }
 
@@ -324,26 +469,47 @@ public class GraphDatabase implements AutoCloseable {
                 }
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("findNodes failed: " + e.getMessage(), e);
+            throw failure("findNodes failed: " + e.getMessage(), e);
         }
         return out;
     }
 
-    /** 列出某 root 的全部节点（带上限），供图谱可视化等结构化读取使用。NOTE 不参与画布。 */
+    /**
+     * 列出某 root 的节点（带上限），供图谱可视化等结构化读取使用。NOTE 不参与画布。
+     *
+     * <p>超出上限时优先保留：全部 ORIGIN（包含树的根）→ 最新的非 PARAMETER/EVIDENCE 节点 →
+     * 最新的 PARAMETER/EVIDENCE。旧实现 {@code ORDER BY id ASC} 让大站点最新观测到的资产永远看不见。
+     * 返回结果按 id 升序，保持视图的稳定顺序。
+     */
     public synchronized List<Node> listNodes(String rootId, int limit) {
-        List<Node> out = new ArrayList<>();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT * FROM graph_nodes WHERE root_id=? AND type<>'NOTE' ORDER BY id ASC LIMIT ?")) {
-            ps.setString(1, rootId);
-            ps.setInt(2, limit > 0 ? limit : 500);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    out.add(readNode(rs));
+        int cap = limit > 0 ? limit : 500;
+        Map<Long, Node> picked = new LinkedHashMap<>();
+        String[] tiers = {
+                "type='ORIGIN'",
+                "type NOT IN ('NOTE','ORIGIN','PARAMETER','EVIDENCE')",
+                "type IN ('PARAMETER','EVIDENCE')"
+        };
+        try {
+            for (String tier : tiers) {
+                int remaining = cap - picked.size();
+                if (remaining <= 0) break;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT * FROM graph_nodes WHERE root_id=? AND " + tier + " ORDER BY id DESC LIMIT ?")) {
+                    ps.setString(1, rootId);
+                    ps.setInt(2, remaining);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            Node n = readNode(rs);
+                            picked.put(n.id(), n);
+                        }
+                    }
                 }
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("listNodes failed: " + e.getMessage(), e);
+            throw failure("listNodes failed: " + e.getMessage(), e);
         }
+        List<Node> out = new ArrayList<>(picked.values());
+        out.sort(java.util.Comparator.comparingLong(Node::id));
         return out;
     }
 
@@ -356,7 +522,7 @@ public class GraphDatabase implements AutoCloseable {
                   SELECT 1 FROM graph_nodes n
                   WHERE n.root_id = e.root_id AND n.type='NOTE'
                     AND n.id IN (e.source_node_id, e.target_node_id))
-                ORDER BY e.id ASC LIMIT ?""")) {
+                ORDER BY e.id DESC LIMIT ?""")) {
             ps.setString(1, rootId);
             ps.setInt(2, limit > 0 ? limit : 2000);
             try (ResultSet rs = ps.executeQuery()) {
@@ -365,8 +531,10 @@ public class GraphDatabase implements AutoCloseable {
                 }
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("listEdges failed: " + e.getMessage(), e);
+            throw failure("listEdges failed: " + e.getMessage(), e);
         }
+        // 超限时保留最新的边（与 listNodes 一致），结果仍按 id 升序
+        out.sort(java.util.Comparator.comparingLong(Edge::id));
         return out;
     }
 
@@ -385,7 +553,7 @@ public class GraphDatabase implements AutoCloseable {
             ps.setLong(3, existing.id());
             ps.executeUpdate();
         } catch (SQLException e) {
-            throw new IllegalStateException("mergeNodeProperties failed: " + e.getMessage(), e);
+            throw failure("mergeNodeProperties failed: " + e.getMessage(), e);
         }
     }
 
@@ -399,7 +567,7 @@ public class GraphDatabase implements AutoCloseable {
             ps.setLong(4, nodeId);
             ps.executeUpdate();
         } catch (SQLException e) {
-            throw new IllegalStateException("setNodeStatus failed: " + e.getMessage(), e);
+            throw failure("setNodeStatus failed: " + e.getMessage(), e);
         }
     }
 
@@ -423,7 +591,7 @@ public class GraphDatabase implements AutoCloseable {
             ps.setLong(4, nodeId);
             ps.executeUpdate();
         } catch (SQLException e) {
-            throw new IllegalStateException("updateNodeNameAndProps failed: " + e.getMessage(), e);
+            throw failure("updateNodeNameAndProps failed: " + e.getMessage(), e);
         }
     }
 
@@ -450,7 +618,7 @@ public class GraphDatabase implements AutoCloseable {
             ps.setLong(4, nodeId);
             ps.executeUpdate();
         } catch (SQLException e) {
-            throw new IllegalStateException("bumpNoteVersionAndUpdate failed: " + e.getMessage(), e);
+            throw failure("bumpNoteVersionAndUpdate failed: " + e.getMessage(), e);
         }
     }
 
@@ -474,7 +642,7 @@ public class GraphDatabase implements AutoCloseable {
                 ps.executeUpdate();
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("deleteNode failed: " + e.getMessage(), e);
+            throw failure("deleteNode failed: " + e.getMessage(), e);
         }
     }
 
@@ -568,6 +736,11 @@ public class GraphDatabase implements AutoCloseable {
 
     // ============ EDGE ============
 
+    /**
+     * 边 upsert。状态合并规则：显式裁决（CONFIRMED / REJECTED）只能被相反的显式裁决改写——
+     * 弱于它的再次断言（INFERRED/DERIVED/OBSERVED）保持原状态；其余取较强者
+     * （OBSERVED > DERIVED > INFERRED）。旧实现会把 CONFIRMED 降成 INFERRED/OBSERVED。
+     */
     public synchronized Edge upsertEdge(String rootId, long sourceNodeId, long targetNodeId, EdgeType relation,
                                         FactStatus status, double confidence,
                                         String sourceType, String sourceId, Map<String, Object> props) {
@@ -576,13 +749,14 @@ public class GraphDatabase implements AutoCloseable {
                 INSERT INTO graph_edges(root_id, source_node_id, target_node_id, relation_type, status, confidence, source_type, source_id, properties, created_at, updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(root_id, source_node_id, target_node_id, relation_type) DO UPDATE SET
-                  status=(
-                    SELECT CASE WHEN e.status='OBSERVED' THEN 'OBSERVED'
-                                WHEN excluded.status='CONFIRMED' THEN 'CONFIRMED'
-                                WHEN excluded.status='OBSERVED' THEN 'OBSERVED'
-                                WHEN e.status='REJECTED' THEN 'REJECTED'
-                                ELSE (CASE WHEN e.status='DERIVED' OR excluded.status='DERIVED' THEN 'DERIVED' ELSE excluded.status END) END
-                    FROM graph_edges e WHERE e.id=graph_edges.id),
+                  status=CASE
+                    WHEN graph_edges.status='REJECTED' THEN
+                      CASE WHEN excluded.status='CONFIRMED' THEN 'CONFIRMED' ELSE 'REJECTED' END
+                    WHEN graph_edges.status='CONFIRMED' THEN 'CONFIRMED'
+                    WHEN excluded.status IN ('CONFIRMED','REJECTED') THEN excluded.status
+                    WHEN graph_edges.status='OBSERVED' OR excluded.status='OBSERVED' THEN 'OBSERVED'
+                    WHEN graph_edges.status='DERIVED' OR excluded.status='DERIVED' THEN 'DERIVED'
+                    ELSE excluded.status END,
                   confidence=CASE WHEN excluded.confidence > graph_edges.confidence THEN excluded.confidence ELSE graph_edges.confidence END,
                   updated_at=excluded.updated_at
                 """;
@@ -610,7 +784,7 @@ public class GraphDatabase implements AutoCloseable {
             }
             return id > 0 ? getEdge(id) : null;
         } catch (SQLException e) {
-            throw new IllegalStateException("upsertEdge failed: " + e.getMessage(), e);
+            throw failure("upsertEdge failed: " + e.getMessage(), e);
         }
     }
 
@@ -621,7 +795,7 @@ public class GraphDatabase implements AutoCloseable {
                 return rs.next() ? readEdge(rs) : null;
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("getEdge failed: " + e.getMessage(), e);
+            throw failure("getEdge failed: " + e.getMessage(), e);
         }
     }
 
@@ -636,7 +810,7 @@ public class GraphDatabase implements AutoCloseable {
                 return rs.next() ? readEdge(rs) : null;
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("getEdge failed: " + e.getMessage(), e);
+            throw failure("getEdge failed: " + e.getMessage(), e);
         }
     }
 
@@ -649,7 +823,7 @@ public class GraphDatabase implements AutoCloseable {
             ps.setLong(4, edgeId);
             ps.executeUpdate();
         } catch (SQLException e) {
-            throw new IllegalStateException("setEdgeStatus failed: " + e.getMessage(), e);
+            throw failure("setEdgeStatus failed: " + e.getMessage(), e);
         }
     }
 
@@ -662,23 +836,33 @@ public class GraphDatabase implements AutoCloseable {
     /** 邻接（双向）：返回 (边, 对端节点) 列表，可按关系类型过滤。 */
     public synchronized List<Junction> neighbors(long nodeId, Set<EdgeType> relationTypes, int cap) {
         List<Junction> out = new ArrayList<>();
-        String typeFilter = (relationTypes != null && !relationTypes.isEmpty())
+        boolean filtered = relationTypes != null && !relationTypes.isEmpty();
+        String typeFilter = filtered
                 ? " AND e.relation_type IN (" + placeholders(relationTypes.size()) + ")" : "";
-        String sql = """
+        String cols = """
                 SELECT e.*, n.id AS nid, n.root_id AS nroot, n.type AS ntype, n.name AS nname,
                        n.canonical_key AS nkey, n.properties AS nprops, n.status AS nstatus,
                        n.confidence AS nconf, n.source_type AS nsrc, n.source_id AS nsrcid,
                        n.created_at AS nc, n.updated_at AS nu
-                FROM graph_edges e JOIN graph_nodes n
-                  ON n.id = CASE WHEN e.source_node_id=? THEN e.target_node_id WHEN e.target_node_id=? THEN e.source_node_id END
-                WHERE n.id IS NOT NULL AND n.status != 'REJECTED'""" + typeFilter + " LIMIT ?";
+                """;
+        // 两个半边各自命中 idx_edges_src / idx_edges_dst；旧实现的 JOIN ON CASE 会全表扫描所有 root 的边。
+        // 推翻（REJECTED）的边与节点都不再作为邻接返回。
+        String sql = cols + """
+                FROM graph_edges e JOIN graph_nodes n ON n.id = e.target_node_id
+                WHERE e.source_node_id=? AND e.status != 'REJECTED' AND n.status != 'REJECTED'""" + typeFilter
+                + " UNION ALL " + cols + """
+                FROM graph_edges e JOIN graph_nodes n ON n.id = e.source_node_id
+                WHERE e.target_node_id=? AND e.source_node_id != e.target_node_id
+                  AND e.status != 'REJECTED' AND n.status != 'REJECTED'""" + typeFilter
+                + " LIMIT ?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             int i = 1;
-            ps.setLong(i++, nodeId);
-            ps.setLong(i++, nodeId);
-            if (relationTypes != null && !relationTypes.isEmpty()) {
-                for (EdgeType t : relationTypes) {
-                    ps.setString(i++, t.name());
+            for (int half = 0; half < 2; half++) {
+                ps.setLong(i++, nodeId);
+                if (filtered) {
+                    for (EdgeType t : relationTypes) {
+                        ps.setString(i++, t.name());
+                    }
                 }
             }
             ps.setInt(i, cap);
@@ -690,7 +874,7 @@ public class GraphDatabase implements AutoCloseable {
                 }
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("neighbors failed: " + e.getMessage(), e);
+            throw failure("neighbors failed: " + e.getMessage(), e);
         }
         return out;
     }
@@ -709,6 +893,35 @@ public class GraphDatabase implements AutoCloseable {
     public synchronized Evidence addEvidence(String rootId, Long nodeId, String sourceType,
                                              String sourceId, String summary, Map<String, Object> metadata) {
         String t = now();
+        // 去重：同一 (root, node, source_type, summary) 只保留一行，重复观测只累加 hits
+        try (PreparedStatement find = conn.prepareStatement(
+                "SELECT * FROM graph_evidence WHERE node_id IS ? AND source_type IS ? AND summary IS ? AND root_id=? "
+                        + "ORDER BY id DESC LIMIT 1")) {
+            if (nodeId != null) {
+                find.setLong(1, nodeId);
+            } else {
+                find.setNull(1, java.sql.Types.INTEGER);
+            }
+            find.setString(2, sourceType);
+            find.setString(3, summary);
+            find.setString(4, rootId);
+            try (ResultSet rs = find.executeQuery()) {
+                if (rs.next()) {
+                    long id = rs.getLong("id");
+                    Evidence existing = new Evidence(id, rs.getString("root_id"), nodeId,
+                            rs.getString("source_type"), rs.getString("source_id"), rs.getString("summary"),
+                            fromJson(rs.getString("metadata")), rs.getString("created_at"));
+                    try (PreparedStatement up = conn.prepareStatement(
+                            "UPDATE graph_evidence SET hits=hits+1 WHERE id=?")) {
+                        up.setLong(1, id);
+                        up.executeUpdate();
+                    }
+                    return existing;
+                }
+            }
+        } catch (SQLException e) {
+            throw failure("addEvidence failed: " + e.getMessage(), e);
+        }
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO graph_evidence(root_id, node_id, source_type, source_id, summary, metadata, created_at) VALUES(?,?,?,?,?,?,?)",
                 Statement.RETURN_GENERATED_KEYS)) {
@@ -730,7 +943,7 @@ public class GraphDatabase implements AutoCloseable {
             }
             return new Evidence(id, rootId, nodeId, sourceType, sourceId, summary, metadata != null ? metadata : new LinkedHashMap<>(), t);
         } catch (SQLException e) {
-            throw new IllegalStateException("addEvidence failed: " + e.getMessage(), e);
+            throw failure("addEvidence failed: " + e.getMessage(), e);
         }
     }
 
@@ -754,7 +967,7 @@ public class GraphDatabase implements AutoCloseable {
                 }
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("evidenceFor failed: " + e.getMessage(), e);
+            throw failure("evidenceFor failed: " + e.getMessage(), e);
         }
         return out;
     }
@@ -784,6 +997,20 @@ public class GraphDatabase implements AutoCloseable {
                 FactStatus.valueOf(rs.getString("status")), rs.getDouble("confidence"),
                 rs.getString("source_type"), rs.getString("source_id"),
                 fromJson(rs.getString("properties")), rs.getString("created_at"), rs.getString("updated_at"));
+    }
+
+    /** SQL 失败转运行时异常；连接已被关闭（项目关闭与操作竞态）时给出明确的 {@link GraphClosedException}。 */
+    private RuntimeException failure(String message, SQLException e) {
+        boolean connClosed;
+        try {
+            connClosed = conn.isClosed();
+        } catch (SQLException ignored) {
+            connClosed = true;
+        }
+        if (connClosed) {
+            return new GraphClosedException(GraphStore.CLOSED_MESSAGE);
+        }
+        return new IllegalStateException(message, e);
     }
 
     @Override

@@ -121,6 +121,19 @@ public class SettingsPanel {
         String getUserPromptText();
         /** 设置加载后刷新「请求分析」页的被动扫描流量来源勾选。 */
         void refreshPassiveScanSources();
+        /** 工作区根已确认变更（失焦/回车/浏览/加载设置），由宿主切换项目根并重绑各 agent。 */
+        default void onWorkplaceRootChanged(String workplaceRoot) { }
+        /** 缓存页统计/清理的目标目录：当前项目的数据目录。 */
+        default String currentProjectDataDir() { return null; }
+        /** 释放当前项目图谱库的文件句柄（Windows 下否则删不掉）。 */
+        default void releaseCurrentGraphFile() { }
+        /** 当前项目的侧栏聊天记录文件；null 表示沿用全局文件。 */
+        default java.nio.file.Path currentChatHistoryFile() { return null; }
+        /** 绑定到"此刻的当前项目"的图谱句柄释放器：清理在后台执行，期间可能已切换项目。 */
+        default Runnable graphFileReleaserForCurrentProject() { return this::releaseCurrentGraphFile; }
+        /** 当前项目的 AgentScope 状态目录；默认项目为 null（在 ~/.agentscope/state）。 */
+        default java.nio.file.Path currentAgentStateHome() { return null; }
+        default String currentProjectName() { return null; }
     }
 
     public SettingsPanel(MontoyaApi api, AgentApiClient apiClient,
@@ -240,6 +253,11 @@ public class SettingsPanel {
         return panel;
     }
 
+    private String cacheBaseDir() {
+        String projectDir = host != null ? host.currentProjectDataDir() : null;
+        return projectDir != null ? projectDir : getWorkplaceDirectoryPath();
+    }
+
     /** 解析某种缓存在当前配置下对应的路径（工作区可能为空）。 */
     private List<java.nio.file.Path> cachePaths(CacheKind kind, String workplace) {
         List<java.nio.file.Path> paths = new ArrayList<>();
@@ -271,6 +289,9 @@ public class SettingsPanel {
                     paths.add(ws.resolve("agents").resolve("burp-ai-active"));
                     paths.add(ws.resolve("agents").resolve("burp-ai-sidebar"));
                     paths.add(ws.resolve("agents").resolve("burp-ai-organizer"));
+                    // 非默认项目的模型上下文（AgentScope 状态库）在项目目录里
+                    java.nio.file.Path stateHome = host != null ? host.currentAgentStateHome() : null;
+                    if (stateHome != null) paths.add(stateHome);
                 }
             }
             case ANALYSIS_RUNS -> {
@@ -296,10 +317,15 @@ public class SettingsPanel {
                 paths.add(base.resolve("knowledge-graph.db-shm"));
             }
             case PYTHON_WORKDIR -> {
-                if (ws != null) paths.add(ws.resolve("python-workdir"));
+                // python-workdir 是全局目录，不随项目
+                String root = getWorkplaceDirectoryPath();
+                if (root != null && !root.isEmpty()) paths.add(java.nio.file.Path.of(root).resolve("python-workdir"));
             }
-            case CHAT_HISTORY -> paths.add(java.nio.file.Path.of(
-                    System.getProperty("user.home"), ".burp_ai_chat_history.dat"));
+            case CHAT_HISTORY -> {
+                java.nio.file.Path projectFile = host != null ? host.currentChatHistoryFile() : null;
+                paths.add(projectFile != null ? projectFile : java.nio.file.Path.of(
+                        System.getProperty("user.home"), ".burp_ai_chat_history.dat"));
+            }
             case RUNTIME_LOGS -> {
                 // 仅内存，无路径
             }
@@ -308,9 +334,9 @@ public class SettingsPanel {
     }
 
     private void refreshCacheSizes(List<CacheRow> rows, JLabel pathLabel, JLabel statusLabel) {
-        // 在 EDT 上读取输入框，后台线程只使用快照
-        final String workplace = getWorkplaceDirectoryPath();
-        SwingUtilities.invokeLater(() -> pathLabel.setText("工作区: "
+        // 在 EDT 上读取，后台线程只使用快照；按项目存放的数据统计当前项目
+        final String workplace = cacheBaseDir();
+        SwingUtilities.invokeLater(() -> pathLabel.setText("当前项目数据目录: "
                 + (workplace == null || workplace.isEmpty() ? "(未配置)" : workplace)));
         new SwingWorker<Map<CacheKind, Long>, Void>() {
             @Override
@@ -355,7 +381,18 @@ public class SettingsPanel {
             statusLabel.setText("请先勾选要清理的缓存类型");
             return;
         }
+        final String targetDir = cacheBaseDir();
+        final String projectName = host != null ? host.currentProjectName() : null;
+        final Runnable releaseGraph = host != null ? host.graphFileReleaserForCurrentProject() : null;
+        final java.util.Map<CacheKind, List<java.nio.file.Path>> targets = new java.util.EnumMap<>(CacheKind.class);
+        for (CacheRow row : selected) {
+            targets.put(row.kind(), cachePaths(row.kind(), targetDir));
+        }
         StringBuilder message = new StringBuilder("确定清理以下缓存？该操作不可恢复：\n");
+        if (projectName != null) {
+            message.append("项目：").append(projectName).append('\n');
+        }
+        message.append("目录：").append(targetDir == null || targetDir.isEmpty() ? "(未配置)" : targetDir).append('\n');
         for (CacheRow row : selected) {
             message.append("• ").append(row.kind().title).append('\n');
         }
@@ -365,7 +402,6 @@ public class SettingsPanel {
             return;
         }
         statusLabel.setText("正在清理…");
-        final String workplace = getWorkplaceDirectoryPath();
         new SwingWorker<long[], Void>() {
             @Override
             protected long[] doInBackground() {
@@ -379,7 +415,7 @@ public class SettingsPanel {
                     if (kind == CacheKind.GRAPH) {
                         // Windows 下 SQLite 句柄未释放会删不掉；先关闭，下一次使用会自动重建
                         try {
-                            com.ai.analyzer.graph.GraphStore.getInstance().close();
+                            if (releaseGraph != null) releaseGraph.run();
                         } catch (Exception ignored) {
                         }
                     }
@@ -387,23 +423,23 @@ public class SettingsPanel {
                         // 活着的 agent 会把会话/记忆状态再写回刚删的目录：
                         // 必须先销毁三个运行时，清理才不会“复活”，也符合「等同新会话」
                         try {
-                            apiClient.startNewSession();
+                            apiClient.purgeAgentMemory();
                         } catch (Exception ignored) {
                         }
                         if (sidebarApiClient != null) {
                             try {
-                                sidebarApiClient.startNewSession();
+                                sidebarApiClient.purgeAgentMemory();
                             } catch (Exception ignored) {
                             }
                         }
                         if (organizerApiClient != null) {
                             try {
-                                organizerApiClient.startNewSession();
+                                organizerApiClient.purgeAgentMemory();
                             } catch (Exception ignored) {
                             }
                         }
                     }
-                    for (java.nio.file.Path p : cachePaths(kind, workplace)) {
+                    for (java.nio.file.Path p : targets.getOrDefault(kind, List.of())) {
                         long size = sizeOf(p);
                         if (deleteRecursively(p)) {
                             // 只统计实际删掉的：被占用删除失败的字节不算“已释放”
@@ -420,6 +456,17 @@ public class SettingsPanel {
             protected void done() {
                 try {
                     long[] result = get();
+                    if (selected.stream().anyMatch(r -> r.kind() == CacheKind.AGENT_MEMORY)) {
+                        // purge 换了会话 id：主动面板的下拉/时间线必须跟上，否则下一轮写进旧会话记录
+                        ActiveAnalysisPanel active = activeAnalysisPanel != null ? activeAnalysisPanel
+                                : (host != null ? host.getActiveAnalysisPanel() : null);
+                        if (active != null) {
+                            try {
+                                active.syncSessionFromClient();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
                     if (selected.stream().anyMatch(r -> r.kind() == CacheKind.RUNTIME_LOGS)) {
                         com.ai.analyzer.util.AppLogBuffer.clear();
                         com.ai.analyzer.util.AppLogBuffer.clearMcpTraffic();
@@ -428,7 +475,8 @@ public class SettingsPanel {
                     }
                     if (selected.stream().anyMatch(r -> r.kind() == CacheKind.CHAT_HISTORY)) {
                         try {
-                            apiClient.clearSharedChatUiHistory();
+                            // 聊天记录属于侧栏 agent，清主动 agent 的内存历史会让旧内容在下次保存时写回
+                            (sidebarApiClient != null ? sidebarApiClient : apiClient).clearSharedChatUiHistory();
                         } catch (Exception ignored) {
                         }
                     }
@@ -1130,10 +1178,15 @@ public class SettingsPanel {
         gbc.gridx = 1; gbc.fill = GridBagConstraints.HORIZONTAL; gbc.weightx = 1.0;
         workplaceDirectoryField = new JTextField("", 30);
         workplaceDirectoryField.setToolTipText("统一工作目录，自动派生：rag / python-workdir / .cache");
-        workplaceDirectoryField.getDocument().addDocumentListener(new DocumentListener() {
-            @Override public void insertUpdate(DocumentEvent e) { applyWorkplaceToDerivedPaths(true, false); }
-            @Override public void removeUpdate(DocumentEvent e) { applyWorkplaceToDerivedPaths(true, false); }
-            @Override public void changedUpdate(DocumentEvent e) { applyWorkplaceToDerivedPaths(true, false); }
+        // 只在确认时生效（回车/失焦/浏览/加载设置）：逐键推送会把半截路径当成工作区，
+        // 反复关库、销毁正在运行的 agent，并在半截目录下建出空库
+        workplaceDirectoryField.addActionListener(e -> applyWorkplaceToDerivedPaths(true, false));
+        workplaceDirectoryField.addFocusListener(new java.awt.event.FocusAdapter() {
+            @Override
+            public void focusLost(java.awt.event.FocusEvent e) {
+                // 临时失焦（切到别的窗口）时用户可能还没输完，不应用半截路径
+                if (!e.isTemporary()) applyWorkplaceToDerivedPaths(true, false);
+            }
         });
         panel.add(workplaceDirectoryField, gbc);
         gbc.gridx = 2; gbc.fill = GridBagConstraints.NONE; gbc.weightx = 0;
@@ -2150,7 +2203,15 @@ public class SettingsPanel {
     private void applyWorkplaceToDerivedPaths(boolean pushToClients, boolean createDirs) {
         if (workplaceDirectoryField == null) return;
         String workplace = workplaceDirectoryField.getText() != null ? workplaceDirectoryField.getText().trim() : "";
-        if (workplace.isEmpty()) return;
+        if (workplace.isEmpty()) {
+            // 清空即回落到默认位置：否则界面显示为空，实际仍在用旧目录
+            if (pushToClients && lastAppliedWorkplace != null) {
+                lastAppliedWorkplace = null;
+                apiClient.setWorkplaceDirectoryPath("");
+                if (host != null) host.onWorkplaceRootChanged(null);
+            }
+            return;
+        }
 
         File workplaceDir = new File(workplace);
         File ragDir = new File(workplaceDir, "rag");
@@ -2173,7 +2234,8 @@ public class SettingsPanel {
             skillsDirectoryField.setText(skillsDir.getAbsolutePath());
         }
 
-        if (pushToClients) {
+        if (pushToClients && !workplaceDir.getAbsolutePath().equals(lastAppliedWorkplace)) {
+            lastAppliedWorkplace = workplaceDir.getAbsolutePath();
             apiClient.setWorkplaceDirectoryPath(workplaceDir.getAbsolutePath());
             apiClient.setRagMcpDocumentsPath(ragDir.getAbsolutePath());
             apiClient.setSkillsDirectoryPath(skillsDir.getAbsolutePath());
@@ -2193,8 +2255,14 @@ public class SettingsPanel {
                 passiveScanManager.getApiClient().setRagMcpDocumentsPath(ragDir.getAbsolutePath());
                 passiveScanManager.getApiClient().setSkillsDirectoryPath(skillsDir.getAbsolutePath());
             }
+            if (host != null) {
+                host.onWorkplaceRootChanged(workplaceDir.getAbsolutePath());
+            }
         }
     }
+
+    /** 上次已推送的工作区，避免失焦/回车重复触发重建。 */
+    private String lastAppliedWorkplace;
 
     /** 主动与侧栏拆成两个 agent 后，把主客户端的配置以快照形式推给侧栏/整理实例。 */
     private void syncApiConfigToSidebar() {
