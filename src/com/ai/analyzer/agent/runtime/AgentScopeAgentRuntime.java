@@ -832,6 +832,12 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                     var builder = HarnessAgent.builder()
                             .name(agentName)
                             .model(model);
+                    // 工具调用调度守卫：执行前修复模型的近义调用（工具名别名 / 参数名偏差 /
+                    // Windows 上的 bash 语法 / headers 字符串），避免一次失败→重试浪费上下文。
+                    builder.middleware(new ToolCallGuardMiddleware(msg -> {
+                        AppLogBuffer.info("ToolCallGuard", msg);
+                        DebugContext.log("ToolCallGuard", "repaired", Map.of("detail", msg));
+                    }));
                     if (systemPrompt != null && !systemPrompt.isEmpty()) {
                         builder.sysPrompt(systemPrompt);
                     }
@@ -1161,7 +1167,7 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
             return this;
         }
 
-        /** 禁用 Harness 原生 Shell 工具（execute_shell_command），默认开启 */
+        /** 禁用 Harness 原生 Shell 工具（注册名 execute），默认开启 */
         public Builder disableShellTool() {
             this.disableShellTool = true;
             return this;

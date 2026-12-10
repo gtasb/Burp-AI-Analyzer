@@ -11,12 +11,18 @@ public class SystemPromptBuilder {
 
     private boolean enableSearch;
     private boolean enableSkills;
+    private boolean enableMcp;
+    private boolean cliToolEnabled = true;
+    private boolean mcpSendToolsEnabled;
     private String customBasePrompt;
 
     public SystemPromptBuilder() {}
 
     public SystemPromptBuilder enableSearch(boolean v) { this.enableSearch = v; return this; }
     public SystemPromptBuilder enableSkills(boolean v) { this.enableSkills = v; return this; }
+    public SystemPromptBuilder enableMcp(boolean v) { this.enableMcp = v; return this; }
+    public SystemPromptBuilder cliToolEnabled(boolean v) { this.cliToolEnabled = v; return this; }
+    public SystemPromptBuilder mcpSendToolsEnabled(boolean v) { this.mcpSendToolsEnabled = v; return this; }
     public SystemPromptBuilder customBasePrompt(String v) { this.customBasePrompt = v; return this; }
 
     public static String getDefaultBasePrompt() {
@@ -58,14 +64,18 @@ public class SystemPromptBuilder {
 
                 ## Step 3: Execution Flow (when exploitable risks are found)
                 1. Construct test payloads (based on identified risk type)
-                2. Use Burp MCP HTTP tools (http_send_request, http_send_requests_parallel, http_fuzz)
-                   to send test requests
+                2. Send test requests with the built-in `curl_send_request` tool first
+                   (method / url / headers / body). If it is unavailable, fall back to the
+                   shell (`execute` + curl on Windows cmd.exe / POSIX sh).
+                   Burp MCP send tools (http_send_request family, http_fuzz) are **disabled by
+                   default** and often hang ~60s — if a call reports the tool does not exist or
+                   times out, switch to curl_send_request immediately; do NOT retry the same call.
                 3. Analyze the response to determine if the vulnerability exists
-                4. **MUST** send successfully verified vulnerability requests to Repeater
-                   for manual verification
+                4. **MUST** hand successfully verified vulnerability requests to Repeater via
+                   the `repeater_send` tool for manual verification
                 5. Use Intruder tools for batch testing when needed
 
-                ## `create_repeater_tab` Smart Decision Rules
+                ## Repeater Send Decision (`repeater_send`)
                 **Principle: Only send requests that need human confirmation to Repeater**
                 - **Vulnerability found / successful POC** → **MUST send**
                 - **Suspected vulnerability / uncertain** → **Recommend sending**
@@ -150,6 +160,11 @@ public class SystemPromptBuilder {
 
                     """);
         }
+
+        // 执行环境事实 + 工具选择/失败降级（与主动侧共用 EnvironmentPrompt）
+        p.append(com.ai.analyzer.core.EnvironmentPrompt.environmentBlock(cliToolEnabled, null, null));
+        p.append(com.ai.analyzer.core.EnvironmentPrompt.toolRoutingBlock(
+                cliToolEnabled, enableMcp, mcpSendToolsEnabled));
 
         // Note: Skills are auto-injected by HarnessAgent as <available_skills> block
         // from workspace/skills/ — no manual injection needed here.

@@ -239,7 +239,8 @@ fan out via snapshot.
   blocked) in MCP 配置 tab; wired through PluginSettings/AgentConfig/AgentConnectionConfig and
   both clients (passive mirrors the active value). Rationale: these tools regularly hang 60s
   with no Reactor fallback; agents should prefer the command line (`execute` + curl) for sending
-  requests — NOT curl_send_request (no prompt guidance steers there; CLI is the preferred path).
+  requests — `curl_send_request` is the preferred channel, `execute` + curl the fallback
+  (policy updated 2026-12-10: prompt now steers curl_send_request first — see "Tool dispatch" below).
 - No interject button anymore (user 2026-11-17): Enter while analyzing = interject; the
   composer tooltip says so.
 - `TokenUsageTracker.setListener` is now MULTI-listener (CopyOnWriteArrayList; `addListener`/
@@ -251,6 +252,38 @@ fan out via snapshot.
 - Renames (user 2026-11-18, user-facing strings only; class/file/method names unchanged):
   「自动继续」→「Loop 模式」,「知识图谱」→「资产图谱」(tab title, settings, tooltips,
   system prompts, tool descriptions).
+
+## Tool dispatch: environment prompt + call-guard middleware (2026-12-10)
+
+用户反馈：模型在 Windows 上经常用 bash 语法（ls/cat/mkdir -p/export/python3/单引号）
+调 `execute`；Burp MCP 调用超时/失败后原样重试；参数名写错（name vs technology、
+root vs root_id、camelCase vs snake_case）导致整轮重来——浪费 token 与上下文。
+分两层处理：
+
+- **预防（提示词）**：`core/EnvironmentPrompt` 生成两段，由 `core/SystemPromptBuilder`
+  （主动/侧栏/整理）与 `scan/pscan/SystemPromptBuilder`（被动）共同追加：
+  - `# 执行环境`：OS + `execute` 的实际 shell（Windows = **cmd.exe**，不是 bash；
+    由 harness `LocalFilesystemWithShell` 决定）、可用/不可用命令（dir/findstr/type vs
+    ls/cat/grep）、编码事实（GBK 输出已解码；中文文件用 write_file）、失败先改写法别原样重复。
+  - `# 工具选择与失败降级`：发请求优先级 curl_send_request > execute+curl >
+    MCP http_send_*（默认屏蔽，调用报「工具不存在」）；失败硬性规则：同一调用最多重试
+    2 次、MCP 超时立即换通道、MCP 不可用要明说。
+  - `cliToolEnabled`/`mcpSendToolsEnabled`/`enableMcp` 参与提示词缓存哈希；默认基础提示词
+   （Step 3 / Repeater 段）已从 http_send_request / create_repeater_tab 改为
+   curl_send_request / repeater_send。
+- **兜底（执行前修复）**：`agent/runtime/ToolCallGuardMiddleware`（Harness 侧注册在
+  `HarnessAgent.Builder.middleware(...)`，被动侧注册在 `ReActAgentRuntime.buildAgent()`，
+  均为 ReAct `onActing` 时机）调用 `ToolCallRepair`：
+  工具名别名（bash/sh/execute_shell_command/run_command→execute）、参数名语义别名
+  （`SEMANTIC_ALIASES`）与 camelCase↔snake_case 模糊匹配（按 `TOOL_PARAMS` 规范参数表，
+  只在目标参数缺失时搬运、绝不覆盖）、`graph_upsert_fingerprint` 的
+  name/type→technology/category、curl 的 headers 字符串→列表与 url 补协议/method 转大写、
+  execute 的绝对路径 working_directory 丢弃、Windows 上 bash→cmd 保守翻译
+  （mkdir -p/ls/cat/export/touch/python3；含管道或 2>&1 时不碰）。修复写 AppLogBuffer
+  （ToolCallGuard 前缀）与 DebugContext；任何异常原样放行。
+- Harness 原生 shell 工具的注册名是 **`execute`**（`ShellExecuteTool.NAME`）；
+  `execute_shell_command` 是 core 里另一个未注册的类，日志/文档别再混用。
+- 文件工具真实名字：`read_file` / `write_file` / `edit_file` / `grep_files` / `glob_files` / `list_files`。
 
 ## Session switcher (会话下拉)
 

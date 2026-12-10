@@ -116,4 +116,40 @@ class SystemPromptBuilderTest {
             assertThat(p).doesNotContain("notebook_");
         }
     }
+
+    @Nested
+    @DisplayName("Environment and tool routing")
+    class EnvironmentRouting {
+
+        @Test
+        @DisplayName("should_inject_environment_and_routing_sections")
+        void injectsEnvironmentBlocks() {
+            String p = new SystemPromptBuilder()
+                    .enableMcp(true)
+                    .cliToolEnabled(true)
+                    .mcpSendToolsEnabled(false)
+                    .build();
+            assertThat(p).contains("# 执行环境")
+                    .contains("# 工具选择与失败降级")
+                    .contains("curl_send_request");
+        }
+
+        @Test
+        @DisplayName("should_mark_mcp_send_tools_disabled_by_default")
+        void marksSendToolsDisabled() {
+            String p = new SystemPromptBuilder()
+                    .enableMcp(true)
+                    .mcpSendToolsEnabled(false)
+                    .build();
+            assertThat(p).contains("默认已禁用")
+                    .doesNotContain("Use Burp MCP HTTP tools (http_send_request");
+        }
+
+        @Test
+        @DisplayName("should_reference_repeater_send_not_create_repeater_tab")
+        void referencesRealRepeaterTool() {
+            String p = new SystemPromptBuilder().build();
+            assertThat(p).contains("repeater_send").doesNotContain("create_repeater_tab");
+        }
+    }
 }

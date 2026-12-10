@@ -532,8 +532,8 @@ public class PassiveScanApiClient {
             // 2. 创建 Toolkit 并注册所有工具
             Toolkit asToolkit = new Toolkit();
 
-            // 注：文件系统工具（read_file/write_file/edit_file/grep/glob）与 Shell 工具
-            // （execute_shell_command）由 Harness 原生提供（workspace 根约束、默认开启），
+            // 注：文件系统工具（read_file/write_file/edit_file/grep_files/glob_files/list_files）与 Shell 工具
+            // （execute）由 Harness 原生提供（workspace 根约束、默认开启），
             // 开关通过 AgentScopeAgentRuntime.disableFilesystemTools()/disableShellTool() 映射；
             // 超长内容统一由原生 ToolResultEviction 落盘 + read_file 读回。
 
@@ -1136,13 +1136,17 @@ public class PassiveScanApiClient {
         int hash = java.util.Objects.hash(
                 enableSearch, enableMcp, enableRagMcp, enableChromeMcp,
                 enableFileSystemAccess, enableSkills, ragMcpDocumentsPath,
+                enableCliTool, enableBurpMcpSendTools,
                 customSystemPrompt);
         String cached = cachedSystemPrompt;
         if (cached != null && hash == cachedPromptConfigHash) return cached;
 
         cached = new SystemPromptBuilder()
                 .enableSearch(enableSearch)
+                .enableMcp(enableMcp)
                 .enableSkills(enableSkills)
+                .cliToolEnabled(enableCliTool)
+                .mcpSendToolsEnabled(enableBurpMcpSendTools)
                 .customBasePrompt(customSystemPrompt)
                 .build();
         cachedSystemPrompt = cached;

@@ -106,7 +106,10 @@ public class ReActAgentRuntime implements AgentRuntime {
                         .timeout(Duration.ofSeconds(120))
                         // 1 次：超时重试会把有副作用的工具（发包/写文件/执行命令）再跑一遍（实测双跑）
                         .maxAttempts(1)
-                        .build());
+                        .build())
+                // 工具调用调度守卫：执行前修复近义调用（与 Harness 侧同一套规则）
+                .middleware(new ToolCallGuardMiddleware(msg ->
+                        com.ai.analyzer.util.AppLogBuffer.info("ToolCallGuard", msg)));
         if (systemPrompt != null && !systemPrompt.isEmpty()) {
             builder.sysPrompt(systemPrompt);
         }

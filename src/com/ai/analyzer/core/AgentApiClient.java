@@ -942,8 +942,8 @@ public class AgentApiClient {
             // 2. 创建 Toolkit 并注册所有工具
             asToolkit = new Toolkit();
 
-            // 注：文件系统工具（read_file/write_file/edit_file/grep/glob）与 Shell 工具
-            // （execute_shell_command）由 Harness 原生提供（workspace 根约束、默认开启），
+            // 注：文件系统工具（read_file/write_file/edit_file/grep_files/glob_files/list_files）与 Shell 工具
+            // （execute）由 Harness 原生提供（workspace 根约束、默认开启），
             // 开关通过 AgentScopeAgentRuntime.disableFilesystemTools()/disableShellTool() 映射；
             // 超长内容统一由原生 ToolResultEviction 落盘 + read_file 读回。
 
@@ -1075,11 +1075,10 @@ public class AgentApiClient {
             if (!config.isEnableCliTool()) {
                 runtimeBuilder.disableShellTool();
             } else {
-                // AgentScope 2.0.2 起内置 execute_shell_command 具备字符集感知的输出解码
-                // （LocalFilesystemWithShell.outputCharset，覆盖 GBK 等 Windows 中文字符集），
-                // 取代此前 Windows 平台禁用内置 shell、自注册编码 workaround 的 ShellExecTool。
+                // Harness 原生 shell 工具的实际注册名是 `execute`（ShellExecuteTool.NAME）；
+                // Windows 下走 cmd.exe 并按本机编码解码输出（GBK 等）。
                 // 注：被动扫描（ReActAgent 无内置 shell）仍在 PassiveScanApiClient 注册 ShellExecTool。
-                logInfo("使用 AgentScope 内置 execute_shell_command 工具");
+                logInfo("使用 AgentScope 原生 execute 工具（Windows 下为 cmd.exe）");
             }
             // 文件沙箱开关（只管路径，与 BYPASS 权限模式无关）
             runtimeBuilder.sandboxEnabled(config.isEnableFileSystemSandbox());
@@ -1794,7 +1793,7 @@ public class AgentApiClient {
 
     /** 提示词内容版本：语义变更（如 2026-11 主动 agent 从图谱只读改回可写）时 +1，
      *  让运行中的旧缓存失效，避免升级后仍拿到上一版提示词。 */
-    private static final int PROMPT_VERSION = 4;
+    private static final int PROMPT_VERSION = 5;
 
     private String buildSystemPrompt(com.ai.analyzer.project.ProjectContext ctx) {
         String block = projectPromptBlock(ctx);
@@ -1809,6 +1808,7 @@ public class AgentApiClient {
                 config.isEnableSearch(), config.isEnableMcp(),
                 config.isEnableRagMcp(), config.isEnableChromeMcp(),
                 config.isEnableFileSystemAccess(), config.isEnableSkills(),
+                config.isEnableCliTool(), config.isEnableBurpMcpSendTools(),
                 config.getRagMcpDocumentsPath(),
                 config.getCustomSystemPrompt(),
                 workplaceSetting,
@@ -1831,6 +1831,8 @@ public class AgentApiClient {
                 .enableSkills(config.isEnableSkills())
                 .ragMcpDocumentsPath(config.getRagMcpDocumentsPath())
                 .customBasePrompt(config.getCustomSystemPrompt())
+                .cliToolEnabled(config.isEnableCliTool())
+                .mcpSendToolsEnabled(config.isEnableBurpMcpSendTools())
                 .pathFacts(workplaceRoot.toAbsolutePath().toString(),
                         fileToolRoot.toAbsolutePath().toString(),
                         System.getProperty("user.name", "burp-user"))
