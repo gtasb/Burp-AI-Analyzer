@@ -104,6 +104,9 @@ class AgentInterjectTest {
 
             StringBuilder firstTurn = new StringBuilder();
             java.util.concurrent.atomic.AtomicBoolean sawInterrupted = new java.util.concurrent.atomic.AtomicBoolean(false);
+            java.util.concurrent.atomic.AtomicBoolean sawResumed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            List<com.ai.analyzer.agent.runtime.RuntimeEventType> interjectSeq =
+                    java.util.Collections.synchronizedList(new java.util.ArrayList<>());
             interjector.start();
             runtime.chat("start", sessionId, new RuntimeEventListener() {
                 @Override
@@ -114,6 +117,11 @@ class AgentInterjectTest {
                     }
                     if (event.type() == com.ai.analyzer.agent.runtime.RuntimeEventType.INTERRUPTED) {
                         sawInterrupted.set(true);
+                        interjectSeq.add(com.ai.analyzer.agent.runtime.RuntimeEventType.INTERRUPTED);
+                    }
+                    if (event.type() == com.ai.analyzer.agent.runtime.RuntimeEventType.RESUMED) {
+                        sawResumed.set(true);
+                        interjectSeq.add(com.ai.analyzer.agent.runtime.RuntimeEventType.RESUMED);
                     }
                 }
             });
@@ -139,6 +147,15 @@ class AgentInterjectTest {
             assertThat(sawInterrupted.get())
                     .as("插话收尾必须发 INTERRUPTED 事件（否则上层会把停止当完成去触发整理）")
                     .isTrue();
+            // 关键回归（Loop 永不续跑）：INTERRUPTED 只是本轮收尾，运行时随后把插话补投进下一轮。
+            // 必须发 RESUMED，让上层清除“已中断”标记；否则本次运行正常完成时也被当成中断，
+            // 永远不触发轮末整理 → Loop 永远不自动继续（真实日志 2026-12-01 复现）。
+            assertThat(sawResumed.get())
+                    .as("插话补投后必须发 RESUMED 事件（否则 Loop 永不触发轮末整理）")
+                    .isTrue();
+            assertThat(interjectSeq.get(interjectSeq.size() - 1))
+                    .as("最终状态必须是 RESUMED（运行正常结束），而不是停留在 INTERRUPTED")
+                    .isEqualTo(com.ai.analyzer.agent.runtime.RuntimeEventType.RESUMED);
             assertThat(presentInSecondRequest)
                     .as("插话文本必须进入后续模型请求（AgentScope 不持久化 interrupt 消息，由运行时队列补投）")
                     .isTrue();

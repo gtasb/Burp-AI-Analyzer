@@ -1603,9 +1603,9 @@ public class AgentApiClient {
                                 if (transcript != null) transcript.toolEnd(toolName, event.toolResult(), toolFailed);
                                 AppLogBuffer.tool("AgentApiClient", "executed: " + (toolName != null ? toolName : "unknown")
                                         + (toolFailed ? " (failed)" : " (ok)"));
-                                if (toolFailed) {
-                                    onChunk.accept("\n⚠️ 工具执行失败: " + escapeHtml(toolName != null ? toolName : "unknown") + "\n");
-                                }
+                                // 失败只通过 TOOL_END 事件呈现为工具行「失败」（时间线），
+                                // 不再往回答正文里插 "⚠️ 工具执行失败: …"（Burp L&F 无该字形，
+                                // 侧栏会显示成方框，且失败信息混进正文）。
                                 emitModelBehavior("TOOL_END", toolName != null ? toolName : "unknown",
                                         "failed", String.valueOf(toolFailed));
                                 // 工具输出随 TOOL_END 一起送 UI（折叠展示，与参数同级）
@@ -1623,14 +1623,22 @@ public class AgentApiClient {
                                         java.util.Map.of("chunks", String.valueOf(contentChunkCount[0])));
                             }
                             case INTERRUPTED -> {
-                                // 人类插话触发的本轮收尾：不算“已分析完成”，
-                                // 不触发轮末整理 agent（这是「停止后直接跑进整理」的根因）
+                                // 人类插话触发的本轮收尾：暂时不算“已分析完成”，
+                                // 不触发轮末整理 agent（这是「停止后直接跑进整理」的根因）。
+                                // 运行时若随后补投插话并继续（RESUMED），标记会被清除。
                                 interrupted[0] = true;
                                 if (onChunk != null && event.text() != null && !event.text().isEmpty()) {
                                     onChunk.accept("\n[收到插话，本轮提前收尾]\n");
                                 }
-                                logInfo("本轮因人类插话提前收尾（不触发整理）");
+                                logInfo("本轮因人类插话提前收尾（等待补投结果）");
                                 DebugContext.log("AgentApiClient", "run_interrupted", null);
+                            }
+                            case RESUMED -> {
+                                // 插话已作为下一轮输入补投，运行继续：本次运行并没有结束，
+                                // 后面正常完成时必须按“已完成”处理（否则 Loop 永不续跑）。
+                                interrupted[0] = false;
+                                logInfo("插话已补投，运行恢复；正常完成时仍触发整理");
+                                DebugContext.log("AgentApiClient", "run_resumed", null);
                             }
                             case SUBAGENT -> {
                                 logInfo("Sub-agent 已创建: " + (event.subagentName() != null ? event.subagentName() : ""));
@@ -1675,8 +1683,8 @@ public class AgentApiClient {
         } finally {
             currentSession = null;
         }
-        // 取消会递增 streamGeneration；错误事件单独标记；人类插话收尾也不算“已分析”。
-        // 三者都不触发轮末整理 agent。
+        // 取消会递增 streamGeneration；错误事件单独标记；人类插话收尾且运行时没有恢复执行
+        // （没有 RESUMED）也不算“已分析”。三者都不触发轮末整理 agent。
         boolean completed = isCurrentStream(streamId) && epoch == projectEpoch.get()
                 && !errored[0] && !interrupted[0];
         if (completed) {

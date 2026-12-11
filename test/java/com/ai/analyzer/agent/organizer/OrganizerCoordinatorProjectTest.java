@@ -36,6 +36,8 @@ class OrganizerCoordinatorProjectTest {
         final CountDownLatch proceed = new CountDownLatch(1);
         volatile ProjectContext current;
         volatile boolean continueDecision;
+        volatile String instructionText = "去测 /next";
+        volatile String gapsText = "";
         volatile Runnable duringTurn = () -> { };
 
         FakeOrganizer(ProjectContext ctx) {
@@ -66,7 +68,8 @@ class OrganizerCoordinatorProjectTest {
             } catch (InterruptedException ignored) {
             }
             duringTurn.run();
-            tool.finish(continueDecision, continueDecision ? "去测 /next" : "", "", continueDecision ? "" : "REPORT-BODY");
+            tool.finish(continueDecision, continueDecision ? instructionText : "", gapsText,
+                    continueDecision ? "" : "REPORT-BODY");
             return "done";
         }
     }
@@ -174,6 +177,26 @@ class OrganizerCoordinatorProjectTest {
         org.proceed.countDown();
         assertThat(c.awaitIdle(5_000)).isTrue();
         assertThat(continued).isEmpty();
+    }
+
+    @Test
+    @DisplayName("continue=true 但省略 instruction：按 gaps 合成续跑指令（真实驻场日志 2026-12-11）")
+    void continueWithoutInstructionUsesGaps() throws Exception {
+        FakeOrganizer org = new FakeOrganizer(a);
+        org.continueDecision = true;
+        org.instructionText = "";
+        org.gapsText = "- /api/x 未做未授权测试\n- swagger/actuator 未探测";
+        org.proceed.countDown();
+        OrganizerCoordinator c = coordinator(org);
+        c.onActiveRunCompleted(run(a));
+        assertThat(c.awaitIdle(5_000)).isTrue();
+        assertThat(continued)
+                .as("只给 gaps 不给 instruction 也必须续跑，否则用户看到的是「整理完就停」")
+                .hasSize(1);
+        assertThat(continued.get(0))
+                .contains("/api/x 未做未授权测试")
+                .contains("swagger/actuator");
+        assertThat(reports).isEmpty();
     }
 
     @Test

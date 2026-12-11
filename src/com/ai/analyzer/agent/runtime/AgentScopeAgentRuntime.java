@@ -331,6 +331,10 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                     while ((queued = pendingInterjections.poll()) != null) {
                         combined.append("\n\n").append(queued);
                     }
+                    // 上一轮 INTERRUPTED 只是让模型收尾，整体运行并未结束：先告知上层
+                    // “已恢复执行”，否则消费者会把它永久当成本次运行被中断收尾，
+                    // 正常完成时也不触发轮末整理（Loop 因此永远不继续）。
+                    listener.onEvent(RuntimeEvent.resumed());
                     // 在途工具（如 300s curl）会继续跑到自身超时/完成，interrupt 只能收尾本轮
                     // 模型循环——补投轮要等它们释放。明确告知监听者，避免「插话后像死了一样」
                     // 的静默窗口（实测：插话打断长工具后 1~2 分钟才进入补投轮）。

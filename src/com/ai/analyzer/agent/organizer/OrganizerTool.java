@@ -208,7 +208,7 @@ public class OrganizerTool {
                     + "否则给出完整渗透测试报告。必须且只能调用一次。")
     public String finish(
             @ToolParam(name = "continue_analysis", description = "是否让主动 agent 继续分析") boolean continueAnalysis,
-            @ToolParam(name = "instruction", description = "继续时给主动 agent 的具体指令；结束时留空", required = false) String instruction,
+            @ToolParam(name = "instruction", description = "继续时给主动 agent 的具体指令（continue_analysis=true 时必填）；结束时留空", required = false) String instruction,
             @ToolParam(name = "gaps", description = "未覆盖点/新攻击向量，简短列表", required = false) String gaps,
             @ToolParam(name = "report_markdown", description = "结束时输出完整渗透测试报告（Markdown）；继续时留空", required = false) String report) {
         decision.set(new Decision(continueAnalysis,

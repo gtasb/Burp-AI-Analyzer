@@ -145,6 +145,11 @@ public final class RuntimeEvent {
         return builder(RuntimeEventType.INTERRUPTED).text(text).build();
     }
 
+    /** 创建一个 {@link RuntimeEventType#RESUMED} 事件（插话已作为下一轮输入，运行继续） */
+    public static RuntimeEvent resumed() {
+        return builder(RuntimeEventType.RESUMED).build();
+    }
+
     /** 创建一个 {@link RuntimeEventType#ERROR} 事件 */
     public static RuntimeEvent error(Throwable error) {
         return builder(RuntimeEventType.ERROR).error(error).build();

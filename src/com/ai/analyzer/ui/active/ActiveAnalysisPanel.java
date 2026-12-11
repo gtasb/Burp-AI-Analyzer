@@ -276,12 +276,26 @@ public class ActiveAnalysisPanel extends JPanel {
         RoundTag tag = lastOrganizerTag;
         if (tag != null && !tagIsCurrent(tag)) {
             // 旧项目/旧会话的整理结论迟到：静默丢弃（返回 true，避免调用方据此 stop 掉当前的循环）
+            com.ai.analyzer.util.AppLogBuffer.info("ActiveAnalysisPanel",
+                    "丢弃迟到的整理续跑（界面代数不一致：clearGen=" + tag.clearGen() + "/" + clearGeneration
+                            + " epoch=" + tag.epoch() + "/" + (apiClient != null ? apiClient.projectEpoch() : -1) + "）");
             lastOrganizerTag = null;
             return true;
         }
-        if (isAnalyzing || apiClient == null) return false;
+        if (isAnalyzing || apiClient == null) {
+            com.ai.analyzer.util.AppLogBuffer.info("ActiveAnalysisPanel",
+                    "整理续跑未启动：isAnalyzing=" + isAnalyzing + " apiClient=" + (apiClient != null));
+            return false;
+        }
         String prompt = instruction == null ? "" : instruction.trim();
-        if (prompt.isEmpty()) return false;
+        if (prompt.isEmpty()) {
+            com.ai.analyzer.util.AppLogBuffer.info("ActiveAnalysisPanel", "整理续跑未启动：指令为空");
+            return false;
+        }
+        com.ai.analyzer.util.AppLogBuffer.info("ActiveAnalysisPanel",
+                "Loop 续跑启动（" + (lastHttpContent.isEmpty() ? "自由对话轮" : "带报文轮")
+                        + "），指令前 120 字: "
+                        + (prompt.length() > 120 ? prompt.substring(0, 120) + "…" : prompt));
         // Loop 模式自由对话轮（无绑定请求）：直接以指令作为下一轮的用户输入继续。
         // 旧行为是「填回输入框后停止」，会让 Loop 链在自由对话轮上断掉
         // （organizer 明明给了继续指令，面板却显示"已停止：主动分析未启动"）。

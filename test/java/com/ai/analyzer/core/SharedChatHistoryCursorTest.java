@@ -73,8 +73,7 @@ class SharedChatHistoryCursorTest {
 
         // 关键断言：已发送的用户消息在同一次调用后就能从 UI 文本里读到，
         // 而不需要重载插件后由 loadChatHistory() 重放
-        javax.swing.JTextPane chatArea = (javax.swing.JTextPane) readField(panel, "chatArea");
-        assertThat(chatArea.getText())
+        assertThat(timelineText(panel))
                 .as("已发送的用户消息必须立即渲染到聊天区")
                 .contains("测试消息-立即渲染");
 
@@ -97,9 +96,17 @@ class SharedChatHistoryCursorTest {
         AgentApiClient client = new AgentApiClient(mockApi, "http://localhost", "k");
         com.ai.analyzer.ui.ChatPanel panel = new com.ai.analyzer.ui.ChatPanel(mockApi, client);
 
-        javax.swing.JTextPane chatArea = (javax.swing.JTextPane) readField(panel, "chatArea");
-        assertThat(chatArea.getText()).contains("正常消息").doesNotContain("这条消息必须立刻可见");
+        assertThat(timelineText(panel)).contains("正常消息").doesNotContain("这条消息必须立刻可见");
         assertThat(client.getSharedChatUiHistorySize()).isEqualTo(1);
+    }
+
+    /** 读取 ChatPanel 卡片时间线的纯文本（与用户可见内容一致）。 */
+    private static String timelineText(com.ai.analyzer.ui.ChatPanel panel) throws Exception {
+        com.ai.analyzer.ui.active.ChatTimeline timeline =
+                (com.ai.analyzer.ui.active.ChatTimeline) readField(panel, "timeline");
+        String[] out = new String[1];
+        javax.swing.SwingUtilities.invokeAndWait(() -> out[0] = timeline.dumpText());
+        return out[0];
     }
 
     private static Object readField(Object target, String name) throws Exception {

@@ -110,6 +110,18 @@ class RuntimeEventTest {
             assertThat(event.memoryAction()).isEqualTo("store");
             assertThat(event.text()).isEqualTo("remembered target: example.com");
         }
+
+        @Test
+        @DisplayName("should_create_interrupted_and_resumed_events")
+        void should_create_interrupted_and_resumed_events() {
+            RuntimeEvent interrupted = RuntimeEvent.interrupted("interrupted by human");
+            assertThat(interrupted.type()).isEqualTo(RuntimeEventType.INTERRUPTED);
+            assertThat(interrupted.text()).isEqualTo("interrupted by human");
+
+            RuntimeEvent resumed = RuntimeEvent.resumed();
+            assertThat(resumed.type()).isEqualTo(RuntimeEventType.RESUMED);
+            assertThat(resumed.text()).isNull();
+        }
     }
 
     @Nested

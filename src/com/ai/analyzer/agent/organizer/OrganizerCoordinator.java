@@ -366,7 +366,19 @@ public final class OrganizerCoordinator {
         }
 
         int max = Math.max(0, maxRounds.getAsInt());
+        String gapsRaw = decision.gaps() == null ? "" : decision.gaps().trim();
         String instruction = decision.instruction() == null ? "" : decision.instruction().trim();
+        // 模型有时只给 continue_analysis=true + gaps 而省略 instruction（真实驻场日志 2026-12-11：
+        // 两台机器各两轮都是如此）。旧判定要求 instruction 非空，于是直接生成报告结束循环，
+        // 用户看到的是「整理完了不继续，等输入」。改为用未覆盖点合成续跑指令。
+        if (instruction.isEmpty() && decision.continueAnalysis() && !gapsRaw.isEmpty()) {
+            instruction = "继续分析。上一轮整理出的未覆盖/待验证点：\n" + gapsRaw
+                    + "\n\n请按这些点继续测试：先读资产图谱与本轮上下文避免重复，逐项验证；"
+                    + "可测的点给出证据并把结论锚定入图（graph_record_analysis_fact），不可测的点写明原因。";
+            if (current) {
+                eventSink.accept("整理 agent 未给具体指令，已根据未覆盖点生成续跑指令");
+            }
+        }
         String normalizedInstruction = normalize(instruction);
         String gaps = normalize(decision.gaps());
         boolean repeated = !normalizedInstruction.isEmpty()
@@ -381,6 +393,15 @@ public final class OrganizerCoordinator {
                 && !instruction.isBlank()
                 && !noProgress
                 && (max == 0 || continuationCount < max);
+        // 每次决策留一条结构化日志：现场「整理完不继续」时不用再靠猜（AppLogBuffer → plugin-*.log）
+        com.ai.analyzer.util.AppLogBuffer.info("OrganizerCoordinator",
+                "决策 canContinue=" + canContinue
+                        + " continue=" + decision.continueAnalysis()
+                        + " auto=" + autoContinueEnabled.getAsBoolean()
+                        + " live=" + isLive(gen) + " current=" + current
+                        + " instructionBlank=" + instruction.isBlank()
+                        + " repeated=" + repeated + " sameGaps=" + sameGaps
+                        + " continuationCount=" + continuationCount + " max=" + max);
 
         if (decision.continueAnalysis() && noProgress && current) {
             eventSink.accept(repeated
@@ -540,7 +561,8 @@ public final class OrganizerCoordinator {
                 先读取资产图谱与笔记，把本轮产出和自上次以来其他 agent 的新贡献整理入图，
                 然后检查是否还有主动 agent 未覆盖的地方或新的攻击向量。
                 最后调用 organizer_finish（恰好一次）：
-                - 需要继续：continue_analysis=true，并给主动 agent 具体的下一步指令；
+                - 需要继续：continue_analysis=true，并且必须填写 instruction（写给主动 agent 的具体下一步指令，
+                  例如「测试 /api/x 的未授权访问」；省略该字段会导致循环无法按你的意图继续）；
                 - 否则：continue_analysis=false，输出完整渗透测试报告。
                 可复现的 POC 用 organizer_send_to_repeater 送进 Repeater；需要反复执行的脚本用
                 organizer_save_script 保存，不要自动执行。

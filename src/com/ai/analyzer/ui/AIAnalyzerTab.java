@@ -741,6 +741,8 @@ public class AIAnalyzerTab extends JPanel {
                     // 用户在「整理决定继续」到「EDT 执行继续」的窗口里按了停止：放弃这一轮
                     if (organizerCoordinator != null && organizerCoordinator.isStopped()) {
                         activeAnalysisPanel.setOrganizerPhase("已停止");
+                        com.ai.analyzer.util.AppLogBuffer.info("AIAnalyzerTab",
+                                "整理已判继续，但循环已被停止（stopped）；放弃排队的下一轮");
                         api.logging().logToOutput("[Organizer] 用户已停止，放弃排队的下一轮");
                         return;
                     }
@@ -754,6 +756,8 @@ public class AIAnalyzerTab extends JPanel {
                             organizerCoordinator.stop();
                         }
                         activeAnalysisPanel.setOrganizerPhase("已停止：主动分析未启动");
+                        com.ai.analyzer.util.AppLogBuffer.info("AIAnalyzerTab",
+                                "整理已判继续，但主动分析未能启动（详见 ActiveAnalysisPanel 日志）；循环已停止");
                         api.logging().logToOutput("[Organizer] 无法Loop 模式，建议: " + instruction);
                     }
                 }),

@@ -32,5 +32,12 @@ public enum RuntimeEventType {
      * “I noticed that you have interrupted me” 结果并结束本轮。
      * 上层不得把它当作正常完成（例如不应触发轮末整理 agent）。
      */
-    INTERRUPTED
+    INTERRUPTED,
+
+    /**
+     * 插话后恢复执行：运行时已把队列里的人类消息作为下一轮输入送入。
+     * 收到本事件说明本轮并未真正结束，它此后正常完成时仍应视为“已完成”
+     * （触发轮末整理 agent，Loop 才能继续）。
+     */
+    RESUMED
 }

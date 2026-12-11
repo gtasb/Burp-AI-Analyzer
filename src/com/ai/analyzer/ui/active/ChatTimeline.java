@@ -93,6 +93,27 @@ public class ChatTimeline extends JPanel {
         return content;
     }
 
+    /** 测试/调试：按顺序把所有卡片文本拼成纯文本（含标签、文本框）。 */
+    public String dumpText() {
+        StringBuilder sb = new StringBuilder();
+        collectText(content, sb);
+        return sb.toString();
+    }
+
+    private static void collectText(java.awt.Component c, StringBuilder sb) {
+        if (c instanceof javax.swing.text.JTextComponent tc) {
+            String t = tc.getText();
+            if (t != null && !t.isEmpty()) sb.append(t).append('\n');
+        } else if (c instanceof JLabel label && label.getText() != null && !label.getText().isBlank()) {
+            sb.append(label.getText()).append('\n');
+        }
+        if (c instanceof java.awt.Container ct) {
+            for (java.awt.Component child : ct.getComponents()) {
+                collectText(child, sb);
+            }
+        }
+    }
+
     /** 左侧强调条配色：用户=蓝（主题前景），agent=中性，报告=品牌蓝 */
     private static final Color ACCENT_USER = new Color(0x2a7de1);
     private static final Color ACCENT_AGENT = new Color(0x8a, 0x93, 0xa2);

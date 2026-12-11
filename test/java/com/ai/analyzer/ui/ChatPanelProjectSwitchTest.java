@@ -82,11 +82,12 @@ class ChatPanelProjectSwitchTest {
     }
 
     static String text(ChatPanel p) throws Exception {
-        Field f = ChatPanel.class.getDeclaredField("chatArea");
+        Field f = ChatPanel.class.getDeclaredField("timeline");
         f.setAccessible(true);
-        JTextPane pane = (JTextPane) f.get(p);
+        com.ai.analyzer.ui.active.ChatTimeline tl =
+                (com.ai.analyzer.ui.active.ChatTimeline) f.get(p);
         String[] out = new String[1];
-        SwingUtilities.invokeAndWait(() -> out[0] = pane.getText());
+        SwingUtilities.invokeAndWait(() -> out[0] = tl.dumpText());
         return out[0];
     }
 
@@ -215,12 +216,18 @@ class ChatPanelProjectSwitchTest {
         Logging logging = Mockito.mock(Logging.class);
         Mockito.when(api.logging()).thenReturn(logging);
         ChatPanel[] ps = panels();
+        Field tl = ChatPanel.class.getDeclaredField("timeline");
+        tl.setAccessible(true);
+        com.ai.analyzer.ui.active.ChatTimeline timeline =
+                (com.ai.analyzer.ui.active.ChatTimeline) tl.get(ps[0]);
         Method behavior = ChatPanel.class.getDeclaredMethod("handleModelBehavior", String.class);
         behavior.setAccessible(true);
         Method flush = ChatPanel.class.getDeclaredMethod("flushThinking");
         flush.setAccessible(true);
         SwingUtilities.invokeAndWait(() -> {
             try {
+                ps[0].currentBlock = timeline.startAssistant("AI助手");
+                timeline.finishAssistant();
                 behavior.invoke(ps[0], "THINKING|SECRET-THINKING Cookie: sid=abc");
                 flush.invoke(ps[0]);
                 behavior.invoke(ps[0], "TOOL_START|curl|{\"headers\":\"Cookie: SECRET-COOKIE\"}");
@@ -235,10 +242,8 @@ class ChatPanelProjectSwitchTest {
         Mockito.verify(logging, Mockito.atLeastOnce()).logToOutput(out.capture());
         assertThat(out.getAllValues()).noneMatch(m -> m.contains("SECRET"));
         assertThat(out.getAllValues()).anyMatch(m -> m.contains("调用工具: curl") && m.contains("字符"));
-        Field dbg = ChatPanel.class.getDeclaredField("debugLogArea");
-        dbg.setAccessible(true);
-        String panelLog = ((JTextArea) dbg.get(ps[0])).getText();
-        assertThat(panelLog).contains("SECRET-COOKIE").contains("SECRET-THINKING");
+        // 参数与思考全文只进本地时间线（工具行/思考行），不写 Burp Output
+        assertThat(timeline.dumpText()).contains("SECRET-COOKIE").contains("SECRET-THINKING");
         SwingUtilities.invokeAndWait(() -> {
             ps[0].dispose();
             ps[1].dispose();

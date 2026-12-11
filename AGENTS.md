@@ -35,6 +35,8 @@ Requires JDK 21 + `--enable-preview` (Maven config handles this).
 - **Agent runtime**: `AgentScopeAgentRuntime` wraps AgentScope 2.0 `HarnessAgent` via `streamEvents()`
 - **Two parallel clients**: `AgentApiClient` (active/chat) and `PassiveScanApiClient` (batch). They have ~90% duplicated code — editing one likely needs the same change in the other
 - **UI**: `AIAnalyzerTab` (3475 lines) is the main JPanel tab; `ChatPanel` is the side panel
+  (since 2026-12-11 it renders through the same `ui/active/ChatTimeline` cards as the active panel:
+  user/assistant cards, inline tool rows, thinking line; no separate debug pane)
 
 ## Key dependencies
 
@@ -167,6 +169,12 @@ with `AgentResultEvent` whose `getGenerateReason() == GenerateReason.INTERRUPTED
 emits a `RuntimeEventType.INTERRUPTED` event (consumers must treat the run as NOT completed — this is
 what stops the organizer from firing after a stop/interject), then the chat loop re-enters
 `buildEventStream` with the queued text as the next user message so the model actually reads it.
+Before re-entering it emits `RuntimeEventType.RESUMED`, which tells consumers the INTERRUPTED was only
+a round ending, not a run ending. `AgentApiClient` clears its sticky `interrupted` flag on RESUMED, so
+a run that was interjected and then completed normally still counts as completed and triggers the
+round-end organizer — without this, any interjection permanently disabled Loop auto-continue
+(root-caused from a real 2026-12-01 log: interject at 13:42, resumed run finished at 13:47+, no
+organizer ever ran). A cancelled/stopped run never emits RESUMED, so its run still ends as interrupted.
 Timing caveat: an interject before the run registers (during agent build / first model call) is lost —
 the UI disables the button until `isAnalyzing` is set, and `chatLocked` clears `pendingInterjections`
 at the start of every new chat so a raced enqueue can never leak into a later turn.
@@ -188,7 +196,12 @@ repeat (no-progress); it no longer resets the organizer session (see “Loop han
 pending `CompletedRun` when organizing is already in flight. `ActiveAnalysisPanel` clears
 `lastCompletedRun` when a run starts so a cancelled/failed run can never re-trigger the organizer
 with a stale handoff. Active UI shows 阶段/轮次/自动继续 plus a timeline that includes organizer tool
-calls and decisions.
+calls and decisions. **Missing-instruction fallback (2026-12-11)**: models sometimes call
+`organizer_finish` with `continue_analysis=true` and only `gaps` (seen on two real machines). The old
+`!instruction.isBlank()` guard then silently ended the loop with a report — the user just saw “整理完
+不继续，等输入”. The coordinator now synthesizes the continuation instruction from `gaps` (prompt and
+tool description also mark instruction as mandatory when continuing), and logs one structured
+`决策 canContinue=…` line per decision so the next occurrence is diagnosable from `plugin-*.log`.
 
 **Loop handoff & organizer context (2026-11-28)**:
 - The handoff used to be only the active agent's final text truncated to 20k — every tool call, request,
@@ -427,8 +440,9 @@ Covered by `OpenCodeHeaderTransportTest`.
   `body().length()`/`subArray(0, 256KB)` instead of `bodyToString()`; passive graph observation skips
   static binaries (images/fonts/media/archives) while keeping JS/CSS/source maps. `RequestSourceDetector`
   must not call `api.proxy().history()` per analysis — use `ProxyHttpRequestResponse.id()`/class names.
-  `ChatPanel` throttles THINKING rendering to 200ms, caps the buffer at 8k chars and logs at most 2k
-  chars to Burp Output.
+  Sidebar `ChatPanel` renders through the same `ChatTimeline` as the active panel (assistant blocks
+  throttle streaming internally; thinking is capped at 8k chars in the panel) and Burp Output only
+  gets event types/lengths — never args/thinking/HTTP content.
 - **Legacy Java-serialized settings**: removing a field needs no `serialVersionUID` bump; native deserialization ignores extra stream fields. The substitution fallback only exists for UID mismatches.
 - **Cross-cutting bugfixes from the 2026-11 deep audit** (7月以来全部新功能对抗式复查): GraphStore.fingerprint uses
   `body().subArray(0,4096)` (was full `bodyToString()` — GB-scale allocation on large archives, OOM kills the
@@ -455,7 +469,7 @@ Covered by `OpenCodeHeaderTransportTest`.
   checkbox states). `analyzeBatch` checks the token budget (was the only spend site without the gate).
   ActiveAuditManager/runtime disposal wired to extension unload (`disposeForUnload`). API-profile delete persists
   immediately. (BatchFuzzTool was deleted 2026-11-17 on user request — fuzzing is better done via agent-written scripts; curl_get/curl_post thin wrappers also removed, keeping only `curl_send_request` as the Burp-MCP fallback.) Google CSE parsing has
-  isJsonNull guards. ChatPanel debugLogArea capped at 300KB. Organizer gets an auto-approve confirm handler
+  isJsonNull guards. Organizer gets an auto-approve confirm handler
   (plan_exit was silently DENIED for it — with Plan Mode saved on, the organizer could never reach
   organizer_finish). Digest injection skips auto-continue rounds (was re-prepended every round, N copies in
   persistent history). Tool-arg summaries no longer emitted as textDelta (polluted digest/handoff). 停止 during
@@ -488,7 +502,9 @@ src/com/ai/analyzer/
 - `PassiveScanApiClient` mirrors `AgentApiClient` but lags behind — when adding features to one, replicate in the other
 - Plugin has multiple constructors with long parameter lists — prefer setter chaining over new constructors
 - `AgentConfig` vs `PluginSettings` vs direct fields on `PassiveScanApiClient`: three ways of storing the same config. Don't add a fourth
-- Markdown rendering in ChatPanel uses `org.commonmark` + custom `MarkdownRenderer.appendMarkdown()` — expensive, so streaming uses line-buffered incremental render with 60ms throttle
+- Markdown rendering in the sidebar timeline happens once per assistant block at `finish()`
+  (`ChatTimeline.AssistantBlock` streams plain text and renders Markdown at the end); streaming
+  re-parsing every tick was the old O(n²) path and must not come back
 - **Never let tests touch the real chat history** (`~/.burp_ai_chat_history.dat`). Any test that constructs `ChatPanel` must set
   `-Dburp.ai.chatHistoryFile=<temp>` first (see `SharedChatHistoryCursorTest`), otherwise assertion text is persisted and the
   running Burp instance replays it as chat history on next start. `ChatPanel` also filters the legacy test marker on load/save/render.
