@@ -64,24 +64,49 @@ public class AgentScopeModelFactory {
             String model,
             boolean enableSearch,
             String customParameters) {
+        return create(provider, apiKey, apiUrl, model, enableSearch, customParameters, "");
+    }
+
+    /**
+     * 带思考强度的创建入口。
+     *
+     * @param thinkingEffort ""（默认/不发送）/ low / medium / high；非法值按默认处理。
+     *        各 provider 的映射见 {@link #createOpenAIModel} / {@link #createDashScopeModel}；
+     *        Anthropic 2.0.5 的 thinking 块不带签名、回放会 400，暂不支持（记录日志后忽略）。
+     */
+    public static Model create(
+            ApiProvider provider,
+            String apiKey,
+            String apiUrl,
+            String model,
+            boolean enableSearch,
+            String customParameters,
+            String thinkingEffort) {
 
         // OpenCode 匿名通道无需 key（凭证固定 public）；其他 provider 必填
         if (provider != ApiProvider.OPENCODE_ANON
                 && (apiKey == null || apiKey.trim().isEmpty())) {
             throw new IllegalArgumentException("API Key 不能为空");
         }
+        String effort = normalizeEffort(thinkingEffort);
 
         if (provider == ApiProvider.OPENAI_COMPATIBLE || provider == ApiProvider.OPENCODE_GO) {
-            return createOpenAIModel(apiKey, apiUrl, model, customParameters);
+            return createOpenAIModel(apiKey, apiUrl, model, customParameters, effort);
         }
         if (provider == ApiProvider.OPENCODE_ANON) {
             // 匿名通道允许空 key（官方 free tier，凭证 Bearer public）
-            return createOpenCodeAnonModel(apiUrl, model, customParameters);
+            return createOpenCodeAnonModel(apiUrl, model, customParameters, effort);
         }
         if (provider == ApiProvider.ANTHROPIC) {
-            return createAnthropicModel(apiKey, apiUrl, model, customParameters);
+            return createAnthropicModel(apiKey, apiUrl, model, customParameters, effort);
         }
-        return createDashScopeModel(apiKey, apiUrl, model, enableSearch, customParameters);
+        return createDashScopeModel(apiKey, apiUrl, model, enableSearch, customParameters, effort);
+    }
+
+    /** 已知思考强度档位（none/minimal/low/medium/high/extra/xhigh/max），其余（含空）一律视为「默认」。 */
+    static String normalizeEffort(String effort) {
+        String e = ModelListFetcher.normalizeEffortLevel(effort);
+        return e == null ? "" : e;
     }
 
     // ========== OpenCode Go ==========
@@ -99,12 +124,16 @@ public class AgentScopeModelFactory {
      * 网关校验头由 {@link OpenCodeHeaderTransport} 注入（与 Go 通道同一套）。
      */
     static Model createOpenCodeAnonModel(String apiUrl, String model, String customParameters) {
+        return createOpenCodeAnonModel(apiUrl, model, customParameters, "");
+    }
+
+    static Model createOpenCodeAnonModel(String apiUrl, String model, String customParameters, String effort) {
         String baseUrl = isBlank(apiUrl)
                 ? OPENCODE_ANON_DEFAULT_URL
                 : normalizeUrl(apiUrl, OPENCODE_ANON_DEFAULT_URL);
         com.ai.analyzer.util.AppLogBuffer.info("AgentScopeModelFactory",
                 "OpenCode 匿名通道: " + baseUrl + " (Bearer public, free 模型按 IP 限额)");
-        return createOpenAIModel(OPENCODE_ANON_CREDENTIAL, baseUrl, model, customParameters);
+        return createOpenAIModel(OPENCODE_ANON_CREDENTIAL, baseUrl, model, customParameters, effort);
     }
 
     /**
@@ -112,45 +141,89 @@ public class AgentScopeModelFactory {
      * 网关校验由 {@link OpenCodeHeaderTransport} 注入（x-opencode-session + User-Agent）。
      */
     static Model createOpenCodeGoModel(String apiKey, String apiUrl, String model, String customParameters) {
+        return createOpenCodeGoModel(apiKey, apiUrl, model, customParameters, "");
+    }
+
+    static Model createOpenCodeGoModel(String apiKey, String apiUrl, String model, String customParameters,
+                                       String effort) {
         String baseUrl = isBlank(apiUrl) ? "https://opencode.ai/zen/go/v1" : normalizeUrl(apiUrl, "https://opencode.ai/zen/go/v1");
-        return createOpenAIModel(apiKey, baseUrl, model, customParameters);
+        return createOpenAIModel(apiKey, baseUrl, model, customParameters, effort);
     }
 
     // ========== DashScope ==========
 
     private static Model createDashScopeModel(
             String apiKey, String apiUrl, String model,
-            boolean enableSearch, String customParameters) {
+            boolean enableSearch, String customParameters, String effort) {
 
         String baseUrl = normalizeUrl(apiUrl, "https://dashscope.aliyuncs.com/api/v1");
         String modelName = isBlank(model) ? "qwen-max" : model.trim();
 
-        GenerateOptions defaultOptions = applyCustomParameters(
-                GenerateOptions.builder().temperature(0.7).executionConfig(MODEL_RETRY),
-                customParameters).build();
+        // DashScope 的思考开关是 enableThinking（builder 级），预算走 GenerateOptions.thinkingBudget；
+        // 只设预算不设开关会抛 IllegalStateException，两者必须成对。
+        Integer budget = budgetForEffort(effort);
+        GenerateOptions.Builder optionsBuilder =
+                GenerateOptions.builder().temperature(0.7).executionConfig(MODEL_RETRY);
+        if (budget != null) {
+            optionsBuilder.thinkingBudget(budget);
+        }
+        GenerateOptions defaultOptions = applyCustomParameters(optionsBuilder, customParameters).build();
 
-        return DashScopeChatModel.builder()
+        DashScopeChatModel.Builder builder = DashScopeChatModel.builder()
                 .apiKey(apiKey)
                 .baseUrl(baseUrl)
                 .modelName(modelName)
                 .stream(true)
                 .enableSearch(enableSearch)
                 .endpointType(EndpointType.AUTO)
-                .defaultOptions(defaultOptions)
-                .build();
+                .defaultOptions(defaultOptions);
+        // 自定义参数里手写了 thinking_budget 却没开 enableThinking 也会触发框架异常，一并兜底
+        if (budget != null || customHasThinkingBudget(customParameters)) {
+            builder.enableThinking(true);
+        }
+        return builder.build();
+    }
+
+    /** 强度档位 → DashScope thinking_budget（none/默认 返回 null 表示不发送）；超过 high 的档位统一给上限 8192。 */
+    static Integer budgetForEffort(String effort) {
+        switch (effort == null ? "" : effort) {
+            case "minimal":
+            case "low": return 1024;
+            case "medium": return 4096;
+            case "high":
+            case "extra":
+            case "xhigh":
+            case "max": return 8192;
+            default: return null;
+        }
+    }
+
+    private static boolean customHasThinkingBudget(String customParameters) {
+        if (isBlank(customParameters)) return false;
+        try {
+            JsonElement root = JsonParser.parseString(customParameters);
+            return root.isJsonObject() && has(root.getAsJsonObject(), "thinking_budget");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     // ========== OpenAI 兼容 ==========
 
     private static Model createOpenAIModel(
-            String apiKey, String apiUrl, String model, String customParameters) {
+            String apiKey, String apiUrl, String model, String customParameters, String effort) {
 
         String baseUrl = normalizeUrl(apiUrl, "https://api.openai.com/v1");
         String modelName = isBlank(model) ? "gpt-3.5-turbo" : model.trim();
 
-        GenerateOptions defaultOptions = applyCustomParameters(
-                GenerateOptions.builder().temperature(0.7).executionConfig(MODEL_RETRY),
-                customParameters).build();
+        // OpenAI 协议用 reasoning_effort 字符串（low/medium/high）；默认不发送该字段。
+        // 自定义参数里的 reasoning_effort 在 applyCustomParameters 里后应用，会覆盖这里的值。
+        GenerateOptions.Builder optionsBuilder =
+                GenerateOptions.builder().temperature(0.7).executionConfig(MODEL_RETRY);
+        if (effort != null && !effort.isEmpty()) {
+            optionsBuilder.reasoningEffort(effort);
+        }
+        GenerateOptions defaultOptions = applyCustomParameters(optionsBuilder, customParameters).build();
 
         OpenAIChatModel.Builder builder = OpenAIChatModel.builder()
                 .apiKey(apiKey)
@@ -188,9 +261,15 @@ public class AgentScopeModelFactory {
     // ========== Anthropic ==========
 
     private static Model createAnthropicModel(
-            String apiKey, String apiUrl, String model, String customParameters) {
+            String apiKey, String apiUrl, String model, String customParameters, String effort) {
 
         String modelName = isBlank(model) ? "claude-sonnet-4-5-20250514" : model.trim();
+        if (effort != null && !effort.isEmpty()) {
+            // AgentScope 2.0.5 的 Anthropic 适配不保留 thinking 块签名，回放历史会 400，
+            // 因此思考强度暂不下发（用户仍可通过自定义参数手写 thinking 对象冒险开启）。
+            com.ai.analyzer.util.AppLogBuffer.info("AgentScopeModelFactory",
+                    "Anthropic 通道暂不支持思考强度配置，已忽略: " + effort);
+        }
 
         GenerateOptions defaultOptions = applyCustomParameters(
                 GenerateOptions.builder().temperature(0.7).maxTokens(4096).executionConfig(MODEL_RETRY),

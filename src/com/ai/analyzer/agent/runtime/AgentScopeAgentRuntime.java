@@ -807,17 +807,20 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
         if (sessionId == null || sessionId.isBlank()) {
             return false;
         }
+        String trimmed = text.trim();
+        pendingInterjections.add(trimmed);
         try {
             Msg msg = Msg.builder()
                     .name("user")
                     .role(MsgRole.USER)
-                    .textContent(text.trim())
+                    .textContent(trimmed)
                     .build();
             String userId = System.getProperty("user.name", "burp-user");
-            pendingInterjections.add(text.trim());
             agent.interrupt(userId, sessionId, msg);
             return true;
         } catch (Exception e) {
+            // interrupt 失败不会产生 INTERRUPTED 事件来消费队列，回滚避免污染下一轮
+            pendingInterjections.remove(trimmed);
             DebugContext.log("AgentScopeAgentRuntime", "interject_failed",
                     Map.of("error", String.valueOf(e.getMessage())));
             return false;

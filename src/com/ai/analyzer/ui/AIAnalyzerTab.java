@@ -16,6 +16,7 @@ import com.ai.analyzer.util.DebugContext;
 import com.ai.analyzer.util.MarkdownRenderer;
 import com.ai.analyzer.scan.rulesmatch.PreScanFilterManager;
 import com.ai.analyzer.ui.active.ActiveAnalysisPanel;
+import com.ai.analyzer.ui.active.ActiveSessionWorkspace;
 import com.ai.analyzer.ui.active.PassiveDataSource;
 
 import javax.swing.*;
@@ -41,9 +42,8 @@ public class AIAnalyzerTab extends JPanel {
     private final AgentApiClient apiClient;
     /** 侧栏聊天的独立 agent（与主动分析拆分） */
     private final AgentApiClient sidebarApiClient;
-    /** 证据整理与攻击向量指引 agent（独立上下文） */
+    /** 证据整理与攻击向量指引 agent（独立上下文；作为配置载体，实际会话由多会话工作区各自创建） */
     private final AgentApiClient organizerClient;
-    private com.ai.analyzer.agent.organizer.OrganizerCoordinator organizerCoordinator;
     private final PreScanFilterManager preScanFilterManager;
     /** 项目：会话、资产图谱、agent 状态的隔离边界 */
     private final ProjectManager projectManager;
@@ -71,6 +71,8 @@ public class AIAnalyzerTab extends JPanel {
     private JTextArea passiveModePromptArea;
     private boolean activeModeSelected = false;
     private ActiveAnalysisPanel activeAnalysisPanel;
+    /** 多会话工作区（左侧会话栏 + 每个会话一个主动面板，可并行运行） */
+    private com.ai.analyzer.ui.active.ActiveSessionWorkspace activeSessionWorkspace;
 
     private final PassiveDataSource passiveDataSource = new PassiveDataSource() {
         @Override
@@ -341,12 +343,11 @@ public class AIAnalyzerTab extends JPanel {
 
     private void awaitForegroundIdle(long timeoutMs) throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMs;
-        if (organizerCoordinator != null) {
-            organizerCoordinator.awaitIdle(Math.max(0, deadline - System.currentTimeMillis()));
+        if (activeSessionWorkspace != null) {
+            activeSessionWorkspace.awaitIdle(Math.max(0, deadline - System.currentTimeMillis()));
         }
         while (System.currentTimeMillis() < deadline
-                && (apiClient.isAnalysisInFlight() || sidebarApiClient.isAnalysisInFlight()
-                || organizerClient.isAnalysisInFlight())) {
+                && sidebarApiClient.isAnalysisInFlight()) {
             Thread.sleep(100);
         }
     }
@@ -363,8 +364,9 @@ public class AIAnalyzerTab extends JPanel {
 
     /** 切换完成后的界面刷新（EDT）。 */
     private void onProjectSwitched() {
-        if (activeAnalysisPanel != null) {
-            activeAnalysisPanel.resetForProject();
+        if (activeSessionWorkspace != null) {
+            // 多会话工作区按新项目重建：关闭所有旧会话运行时，恢复该项目上次的会话
+            activeSessionWorkspace.reloadForCurrentProject(projectManager.current());
         }
         rebuildPassiveScanTable();
         api.logging().logToOutput("[Project] 当前项目: " + projectManager.current().project().name());
@@ -418,6 +420,11 @@ public class AIAnalyzerTab extends JPanel {
             public void setPromptTextForAllModes(String text) {
                 String prompt = text != null ? text : "";
                 if (passiveModePromptArea != null) passiveModePromptArea.setText(prompt);
+                if (activeSessionWorkspace != null) {
+                    for (ActiveAnalysisPanel p : activeSessionWorkspace.allPanels()) {
+                        if (p.getPromptArea() != null) p.getPromptArea().setText(prompt);
+                    }
+                }
                 if (activeAnalysisPanel != null && activeAnalysisPanel.getPromptArea() != null) {
                     activeAnalysisPanel.getPromptArea().setText(prompt);
                 }
@@ -469,6 +476,30 @@ public class AIAnalyzerTab extends JPanel {
                     return activeAnalysisPanel.getPromptArea().getText().trim();
                 }
                 return userPromptArea != null ? userPromptArea.getText().trim() : "";
+            }
+
+            @Override
+            public void forEachActivePanel(java.util.function.Consumer<ActiveAnalysisPanel> action) {
+                if (activeSessionWorkspace != null) {
+                    for (ActiveAnalysisPanel p : activeSessionWorkspace.allPanels()) {
+                        action.accept(p);
+                    }
+                } else if (activeAnalysisPanel != null) {
+                    action.accept(activeAnalysisPanel);
+                }
+            }
+
+            @Override
+            public java.util.List<AgentApiClient> extraAgentClients() {
+                return activeSessionWorkspace == null
+                        ? java.util.List.of() : activeSessionWorkspace.allClients();
+            }
+
+            @Override
+            public void reloadSessionsAfterPurge() {
+                if (activeSessionWorkspace != null) {
+                    activeSessionWorkspace.reloadForCurrentProject(projectManager.current());
+                }
             }
         };
     }
@@ -731,55 +762,85 @@ public class AIAnalyzerTab extends JPanel {
         rightSplitPane.setBottomComponent(passiveResultPanel);
         passiveMainSplitPane.setRightComponent(rightSplitPane);
 
-        activeAnalysisPanel = new ActiveAnalysisPanel(api);
-        activeAnalysisPanel.bind(apiClient, this::updateApiClientConfigForAnalysis, this::onAnalysisStateChanged, passiveDataSource);
+        activeSessionWorkspace = new ActiveSessionWorkspace(api, passiveDataSource, new ActiveSessionWorkspace.Host() {
+            @Override
+            public void applyConfigToSession(AgentApiClient active, AgentApiClient organizer) {
+                // 先把设置页当前 UI 配置推到主客户端，再以它为单一事实来源生成快照
+                updateApiClientConfigForAnalysis();
+                com.ai.analyzer.core.AgentConnectionConfig snapshot =
+                        com.ai.analyzer.core.AgentConnectionConfig.from(apiClient.getConfig());
+                if (active != null && active != apiClient) {
+                    active.applySnapshot(snapshot);
+                    if (preScanFilterManager != null) {
+                        active.setPreScanFilterManager(preScanFilterManager);
+                    }
+                }
+                if (organizer != null && organizer != organizerClient) {
+                    organizer.applySnapshot(snapshot);
+                    if (preScanFilterManager != null) {
+                        organizer.setPreScanFilterManager(preScanFilterManager);
+                    }
+                }
+            }
 
-        // 主动分析轮末：独立整理 agent 入图、判断是否继续；循环由设置页控制
-        organizerCoordinator = new com.ai.analyzer.agent.organizer.OrganizerCoordinator(
-                organizerClient,
-                instruction -> SwingUtilities.invokeLater(() -> {
-                    // 用户在「整理决定继续」到「EDT 执行继续」的窗口里按了停止：放弃这一轮
-                    if (organizerCoordinator != null && organizerCoordinator.isStopped()) {
-                        activeAnalysisPanel.setOrganizerPhase("已停止");
-                        com.ai.analyzer.util.AppLogBuffer.info("AIAnalyzerTab",
-                                "整理已判继续，但循环已被停止（stopped）；放弃排队的下一轮");
-                        api.logging().logToOutput("[Organizer] 用户已停止，放弃排队的下一轮");
-                        return;
-                    }
-                    // Loop 模式必须回到主动模式，否则结果会渲染到被动面板
-                    if (analysisModeComboBox != null
-                            && !MODE_ACTIVE.equals(analysisModeComboBox.getSelectedItem())) {
-                        analysisModeComboBox.setSelectedItem(MODE_ACTIVE);
-                    }
-                    if (!activeAnalysisPanel.continueWithInstruction(instruction)) {
-                        if (organizerCoordinator != null) {
-                            organizerCoordinator.stop();
-                        }
-                        activeAnalysisPanel.setOrganizerPhase("已停止：主动分析未启动");
-                        com.ai.analyzer.util.AppLogBuffer.info("AIAnalyzerTab",
-                                "整理已判继续，但主动分析未能启动（详见 ActiveAnalysisPanel 日志）；循环已停止");
-                        api.logging().logToOutput("[Organizer] 无法Loop 模式，建议: " + instruction);
-                    }
-                }),
-                report -> activeAnalysisPanel.showOrganizerReport(report.markdown(), report.file()),
-                phase -> activeAnalysisPanel.setOrganizerPhase(phase),
-                event -> activeAnalysisPanel.appendOrganizerEvent(event),
-                () -> settingsPanel == null || settingsPanel.isOrganizerAutoContinue(),
-                () -> settingsPanel == null ? 0 : settingsPanel.getOrganizerMaxRounds());
-        activeAnalysisPanel.setOnRunCompleted(organizerCoordinator::onActiveRunCompleted);
-        // 续跑前同时核对项目与会话仍是当前的，避免整理结论投进别的会话
-        organizerCoordinator.setActiveClient(apiClient);
-        activeAnalysisPanel.setOnRunStarted(organizerCoordinator::resetLoop);
-        activeAnalysisPanel.bindAutoContinue(settingsPanel::isOrganizerAutoContinue,
-                settingsPanel::setOrganizerAutoContinue);
-        // 主动面板的「⏸ 停止」：级联停整理 agent（含排队的下一轮）+ 主动 agent。
-        // 与本类 stopAnalysis() 同一条链，保证整理轮也能被打断。
-        activeAnalysisPanel.bindStopLoop(this::stopAnalysis);
+            @Override
+            public boolean isAutoContinueEnabled() {
+                return settingsPanel == null || settingsPanel.isOrganizerAutoContinue();
+            }
+
+            @Override
+            public void setAutoContinueEnabled(boolean enabled) {
+                if (settingsPanel != null) {
+                    settingsPanel.setOrganizerAutoContinue(enabled);
+                }
+                // 其它已打开会话面板的 Loop 勾选框跟随（否则各面板显示不一致）
+                if (activeSessionWorkspace != null) {
+                    activeSessionWorkspace.syncLoopCheckboxes(enabled);
+                }
+            }
+
+            @Override
+            public int maxRounds() {
+                return settingsPanel == null ? 0 : settingsPanel.getOrganizerMaxRounds();
+            }
+
+            @Override
+            public void ensureActiveModeVisible() {
+                // Loop 续跑必须回到主动模式，否则后台会话的输出会落在不可见的卡片里
+                if (analysisModeComboBox != null
+                        && !MODE_ACTIVE.equals(analysisModeComboBox.getSelectedItem())) {
+                    analysisModeComboBox.setSelectedItem(MODE_ACTIVE);
+                }
+            }
+
+            @Override
+            public void onSelectedPanelChanged(ActiveAnalysisPanel panel) {
+                activeAnalysisPanel = panel;
+                if (settingsPanel != null) {
+                    settingsPanel.setActiveAnalysisPanel(panel);
+                }
+                if (panel == null) {
+                    return;
+                }
+                panel.setPlanModeSelected(apiClient.isEnablePlanMode());
+                if (activeModeSelected) {
+                    userPromptArea = panel.getPromptArea();
+                    panel.setActiveMode(true, null);
+                } else if (passiveModePromptArea != null) {
+                    panel.setActiveMode(false, passiveModePromptArea);
+                }
+            }
+
+            @Override
+            public void onSelectedAnalysisStateChanged(boolean analyzing) {
+                onAnalysisStateChanged(analyzing);
+            }
+        });
 
         centerModeCardLayout = new CardLayout();
         centerModeCardPanel = new JPanel(centerModeCardLayout);
         centerModeCardPanel.add(passiveMainSplitPane, CARD_PASSIVE);
-        centerModeCardPanel.add(activeAnalysisPanel, CARD_ACTIVE);
+        centerModeCardPanel.add(activeSessionWorkspace, CARD_ACTIVE);
         centerModeCardLayout.show(centerModeCardPanel, CARD_PASSIVE);
         // 按初始模式立即接线一次。switchAnalysisMode 原本只由模式 combo 的 action 触发，
         // 而 combo 是先 setSelectedItem 再 addActionListener，构造期不会触发 action；
@@ -1626,17 +1687,10 @@ public class AIAnalyzerTab extends JPanel {
 
         JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 5));
         JButton newSessionButton = new JButton("＋ 新会话");
-        newSessionButton.setToolTipText("新开一个会话：销毁当前 Agent 会话与记忆，从头开始（结果区清空）");
+        newSessionButton.setToolTipText("新开一个可并行运行的会话（原会话保留在左侧列表中，可随时切回）");
         newSessionButton.addActionListener(e -> {
-            if (organizerCoordinator != null) {
-                organizerCoordinator.stop();
-                organizerCoordinator.resetLoop();
-            }
-            if (apiClient != null) {
-                apiClient.clearLastCompletedRun();
-            }
-            if (activeAnalysisPanel != null) {
-                activeAnalysisPanel.startNewSession();
+            if (activeSessionWorkspace != null) {
+                activeSessionWorkspace.newSession();
             }
         });
         analyzeButton = new JButton("开始分析");
@@ -1673,12 +1727,20 @@ public class AIAnalyzerTab extends JPanel {
             passiveControlDetailsPanel.setVisible(!active);
         }
         if (active) {
-            userPromptArea = activeAnalysisPanel.getPromptArea();
-            activeAnalysisPanel.setActiveMode(true, null);
+            ActiveAnalysisPanel panel = activeSessionWorkspace == null
+                    ? null : activeSessionWorkspace.selectedPanel();
+            if (panel != null) {
+                userPromptArea = panel.getPromptArea();
+                panel.setActiveMode(true, null);
+            }
         } else {
             resultTextPane = passiveScanResultPane;
             userPromptArea = passiveModePromptArea;
-            activeAnalysisPanel.setActiveMode(false, passiveModePromptArea);
+            ActiveAnalysisPanel panel = activeSessionWorkspace == null
+                    ? null : activeSessionWorkspace.selectedPanel();
+            if (panel != null) {
+                panel.setActiveMode(false, passiveModePromptArea);
+            }
         }
         revalidate();
         repaint();
@@ -1691,6 +1753,7 @@ public class AIAnalyzerTab extends JPanel {
         apiClient.setModel(settingsPanel.getModel());
         apiClient.setCustomParameters(settingsPanel.getCustomParameters());
         apiClient.setMaxTokens(settingsPanel.getMaxTokens());
+        apiClient.setThinkingEffort(settingsPanel.getThinkingEffort());
         com.ai.analyzer.util.TokenUsageTracker.instance().setBudget(parseTokenBudget(settingsPanel.getTokenBudget()));
         apiClient.setEnableSearch(settingsPanel.isSearchEnabled());
         if (settingsPanel != null) {
@@ -1780,35 +1843,28 @@ public class AIAnalyzerTab extends JPanel {
     }
 
     private void performAnalysis() {
-        if (activeAnalysisPanel != null) {
+        com.ai.analyzer.ui.active.ActiveSessionWorkspace ws = activeSessionWorkspace;
+        ActiveAnalysisPanel panel = ws == null ? null : ws.selectedPanel();
+        if (panel != null) {
             // 分析输出渲染在主动面板的会话时间线里；被动模式下点「开始分析」
             // 必须先切到主动卡片，否则输出落在隐藏面板（几分钟零反馈）。
             if (analysisModeComboBox != null
                     && MODE_PASSIVE.equals(analysisModeComboBox.getSelectedItem())) {
                 analysisModeComboBox.setSelectedItem(MODE_ACTIVE);
             }
-            activeAnalysisPanel.performAnalysis();
+            panel.performAnalysis();
         }
     }
 
     private void stopAnalysis() {
-        if (organizerCoordinator != null) {
-            organizerCoordinator.stop();
-        }
-        if (organizerClient != null) {
-            organizerClient.cancelStreaming();
-        }
-        if (activeAnalysisPanel != null) {
-            activeAnalysisPanel.stopAnalysis();
+        if (activeSessionWorkspace != null) {
+            activeSessionWorkspace.stopSelected();
         }
     }
 
     private void clearResults() {
-        if (organizerCoordinator != null) {
-            organizerCoordinator.stop();
-        }
-        if (activeAnalysisPanel != null) {
-            activeAnalysisPanel.clearResults();
+        if (activeSessionWorkspace != null) {
+            activeSessionWorkspace.clearSelected();
         }
     }
 
@@ -1906,9 +1962,11 @@ public class AIAnalyzerTab extends JPanel {
         return sidebarApiClient;
     }
 
-    /** 请求分析页主动扫描使用的 agent */
+    /** 请求分析页主动扫描使用的 agent（当前选中的会话；无会话时回落到配置载体客户端） */
     public AgentApiClient getActiveApiClient() {
-        return apiClient;
+        AgentApiClient selected = activeSessionWorkspace == null
+                ? null : activeSessionWorkspace.selectedClient();
+        return selected != null ? selected : apiClient;
     }
 
     public AgentApiClient getSidebarApiClient() {
@@ -1919,6 +1977,9 @@ public class AIAnalyzerTab extends JPanel {
     public void disposeForUnload() {
         // 先停所有在途分析，再释放运行时；最后关闭项目（落盘、释放 SQLite 句柄）
         try { stopAnalysis(); } catch (Exception ignored) { }
+        if (activeSessionWorkspace != null) {
+            try { activeSessionWorkspace.disposeAllForUnload(); } catch (Exception ignored) { }
+        }
         if (passiveScanManager != null) {
             try { passiveScanManager.stopPassiveScan(); } catch (Exception ignored) { }
         }

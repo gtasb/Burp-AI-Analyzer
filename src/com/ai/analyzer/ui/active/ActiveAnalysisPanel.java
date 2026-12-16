@@ -49,9 +49,6 @@ public class ActiveAnalysisPanel extends JPanel {
     private JComboBox<String> planModeComboBox;
     private JComboBox<com.ai.analyzer.core.SessionStore.Session> sessionCombo;
     private JCheckBox autoContinueCheckBox;
-    /** 折叠开关：收起头部工具区，把整屏让给对话时间线（CC 风格） */
-    private JToggleButton collapseButton;
-    private JPanel headerExpandedPanel;
     private JPanel statusBar;
     private JLabel targetLabel;
     private JLabel targetDetailLabel;
@@ -131,6 +128,16 @@ public class ActiveAnalysisPanel extends JPanel {
         return activeModePromptArea;
     }
 
+    /** 本面板绑定的 ACTIVE 客户端（多会话工作区/清理缓存等外部入口使用）。 */
+    public AgentApiClient getApiClient() {
+        return apiClient;
+    }
+
+    /** 面板标题用：当前会话 id（未开过会话时 null）。 */
+    public String getCurrentSessionId() {
+        return currentSessionId;
+    }
+
     /** workplace 变更后刷新会话列表（外部入口，保留旧方法名语义）。 */
     public void reloadRunHistory() {
         refreshSessionCombo();
@@ -180,7 +187,7 @@ public class ActiveAnalysisPanel extends JPanel {
         currentSessionId = null;
         // 提示词输入框是全局设置（随设置保存/恢复），切项目不清空
         timeline.clear();
-        if (targetLabel != null) targetLabel.setText("未选择请求 — 自由对话模式");
+        if (targetLabel != null) targetLabel.setText("自由对话");
         if (targetDetailLabel != null) targetDetailLabel.setText("");
         if (phaseLabel != null) phaseLabel.setText("阶段：空闲");
         if (roundLabel != null) roundLabel.setText("轮次：0");
@@ -335,104 +342,30 @@ public class ActiveAnalysisPanel extends JPanel {
         setLayout(new BorderLayout(0, 0));
         setBorder(new EmptyBorder(0, 0, 0, 0));
 
-        // 头部：始终可见一行状态摘要（折叠钮+目标+阶段+轮次+token），
-        // 其下是可折叠的控件行（详情/Loop 模式/模式/历史/清空）。
-        // 点击折叠钮收起控件行，纵向空间全部让给对话时间线（CC 风格）。
-        add(buildCollapsibleHeader(), BorderLayout.NORTH);
+        // 头部单行：目标 + 目标详情 + Loop 模式 + 计划模式 | 阶段/轮次/token + 停止（用户反馈：合并成一行）
+        add(buildHeader(), BorderLayout.NORTH);
 
         add(timeline, BorderLayout.CENTER);
 
         add(buildComposer(), BorderLayout.SOUTH);
     }
 
-    private JComponent buildCollapsibleHeader() {
-        JPanel header = new JPanel(new BorderLayout(0, 0));
-        header.setOpaque(false);
-
-        statusBar = buildStatusBar();
-        header.add(statusBar, BorderLayout.CENTER);
-
-        headerExpandedPanel = buildExpandedPanel();
-        header.add(headerExpandedPanel, BorderLayout.SOUTH);
-        return header;
-    }
-
-    /** 始终可见的一行：折叠钮 + 目标 + 阶段 + 轮次 + token。 */
-    private JPanel buildStatusBar() {
+    /** 单行头部：目标/目标详情/Loop 模式/计划模式 + 阶段/轮次/token + 停止。 */
+    private JPanel buildHeader() {
         JPanel bar = new JPanel(new BorderLayout(6, 0));
         bar.setOpaque(false);
         bar.setBorder(new EmptyBorder(2, 4, 2, 4));
 
-        collapseButton = new JToggleButton("▾");
-        collapseButton.setToolTipText("折叠工具区（把整个面板高度让给对话）");
-        collapseButton.setFont(collapseButton.getFont().deriveFont(11f));
-        collapseButton.setMargin(new Insets(0, 2, 0, 2));
-        collapseButton.setFocusable(false);
-        collapseButton.addActionListener(e -> {
-            boolean collapsed = collapseButton.isSelected();
-            collapseButton.setText(collapsed ? "▸" : "▾");
-            collapseButton.setToolTipText(collapsed
-                    ? "展开工具区（目标详情/Loop 模式/模式/历史）"
-                    : "折叠工具区（把整个面板高度让给对话）");
-            headerExpandedPanel.setVisible(!collapsed);
-            revalidate();
-            repaint();
-        });
-        bar.add(collapseButton, BorderLayout.WEST);
-
-        JPanel info = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        info.setOpaque(false);
-        targetLabel = new JLabel("未选择请求 — 自由对话模式");
-        UIStyles.setFont(targetLabel, 12f, Font.BOLD);
-        targetLabel.setForeground(new Color(0x2a7de1));
-        info.add(targetLabel);
-        phaseLabel = new JLabel("阶段：空闲");
-        UIStyles.setFont(phaseLabel, 11f, Font.PLAIN);
-        phaseLabel.setForeground(UIStyles.hintColor());
-        info.add(phaseLabel);
-        roundLabel = new JLabel("轮次：0");
-        UIStyles.setFont(roundLabel, 11f, Font.PLAIN);
-        roundLabel.setForeground(UIStyles.hintColor());
-        info.add(roundLabel);
-        tokenLabel = new JLabel(TokenUsageTracker.instance().snapshot().summary());
-        UIStyles.setFont(tokenLabel, 10f, Font.PLAIN);
-        tokenLabel.setForeground(UIStyles.hintColor());
-        info.add(tokenLabel);
-        // USAGE 事件到达时即时刷新（此前只在 setOrganizerPhase/buildUi 时读一次快照，
-        // 分析运行中永远显示 0；被动状态栏有自己的 listener，这里给主动面板接同一份）
-        TokenUsageTracker.instance().setListener(snapshot ->
-                SwingUtilities.invokeLater(() -> {
-                    if (tokenLabel != null) tokenLabel.setText(snapshot.summary());
-                }));
-        bar.add(info, BorderLayout.CENTER);
-
-        // 停止按钮：分析中/整理中始终可见可点，级联停掉主动 agent + 整理 agent + 排队的下一轮。
-        // 之前主动模式没有停止入口（被动面板的「停止」按钮只在主动 worker 运行时启用），
-        // 整理 agent 一跑就是几分钟且无法打断（用户反馈）。
-        stopLoopButton = new JButton("⏸ 停止");
-        stopLoopButton.setToolTipText("停止当前主动分析 / 整理 agent / Loop 循环");
-        UIStyles.styleSecondary(stopLoopButton);
-        stopLoopButton.setMargin(new Insets(1, 8, 1, 8));
-        stopLoopButton.setFocusable(false);
-        stopLoopButton.setVisible(false);
-        stopLoopButton.addActionListener(e -> {
-            Runnable action = stopLoopAction;
-            if (action != null) {
-                action.run();
-            } else {
-                stopAnalysis();
-            }
-        });
-        bar.add(stopLoopButton, BorderLayout.EAST);
-        return bar;
-    }
-
-    /** 可折叠的控件行：目标详情 / Loop 模式 / 计划模式 / 会话切换 / 新会话。 */
-    private JPanel buildExpandedPanel() {
         JPanel row = new JPanel();
         row.setLayout(new BoxLayout(row, BoxLayout.X_AXIS));
         row.setOpaque(false);
-        row.setBorder(new EmptyBorder(0, 22, 2, 4));
+
+        targetLabel = new JLabel("自由对话");
+        UIStyles.setFont(targetLabel, 12f, Font.BOLD);
+        targetLabel.setForeground(new Color(0x2a7de1));
+        targetLabel.setAlignmentY(Component.CENTER_ALIGNMENT);
+        row.add(targetLabel);
+        row.add(Box.createHorizontalStrut(8));
 
         targetDetailLabel = new JLabel("");
         UIStyles.setFont(targetDetailLabel, 11f, Font.PLAIN);
@@ -460,14 +393,11 @@ public class ActiveAnalysisPanel extends JPanel {
         planModeComboBox.setAlignmentY(Component.CENTER_ALIGNMENT);
         planModeComboBox.addActionListener(e -> handlePlanModeChanged());
         row.add(planModeComboBox);
-        row.add(Box.createHorizontalStrut(6));
+        row.add(Box.createHorizontalStrut(12));
 
+        // 会话切换已移到左侧会话栏（ActiveSessionWorkspace）：本面板不再显示会话下拉、新会话、
+        // 删除按钮。sessionCombo 仍保留为不可见的数据模型（既有会话恢复逻辑与测试使用）。
         sessionCombo = new JComboBox<>();
-        sessionCombo.setMaximumSize(new Dimension(260, 24));
-        sessionCombo.setPreferredSize(new Dimension(260, 24));
-        sessionCombo.setAlignmentY(Component.CENTER_ALIGNMENT);
-        sessionCombo.setToolTipText("本项目的会话列表（最近活跃在前）：切回后用同一会话 id 继续，"
-                + "模型上下文按会话保存在 AgentScope 状态库，插件重启后仍可续聊；删除会话会一并删除其上下文");
         sessionCombo.setRenderer(new javax.swing.DefaultListCellRenderer() {
             @Override
             public java.awt.Component getListCellRendererComponent(
@@ -494,25 +424,54 @@ public class ActiveAnalysisPanel extends JPanel {
                 switchToSession(s);
             }
         });
-        row.add(sessionCombo);
-        row.add(Box.createHorizontalStrut(6));
 
-        JButton newSessionButton = new JButton("＋ 会话");
-        newSessionButton.setToolTipText("新开一个会话（当前会话保留在列表中，可随时切回）");
-        newSessionButton.setAlignmentY(Component.CENTER_ALIGNMENT);
-        UIStyles.styleSecondary(newSessionButton);
-        newSessionButton.addActionListener(e -> startNewSession());
-        row.add(newSessionButton);
-        row.add(Box.createHorizontalStrut(6));
+        phaseLabel = new JLabel("阶段：空闲");
+        UIStyles.setFont(phaseLabel, 11f, Font.PLAIN);
+        phaseLabel.setForeground(UIStyles.hintColor());
+        phaseLabel.setAlignmentY(Component.CENTER_ALIGNMENT);
+        row.add(phaseLabel);
+        row.add(Box.createHorizontalStrut(8));
 
-        JButton deleteSessionButton = new JButton("删除");
-        deleteSessionButton.setToolTipText("删除当前选中的会话及其模型上下文（不可恢复）");
-        deleteSessionButton.setAlignmentY(Component.CENTER_ALIGNMENT);
-        UIStyles.styleSecondary(deleteSessionButton);
-        deleteSessionButton.addActionListener(e -> deleteCurrentSession());
-        row.add(deleteSessionButton);
+        roundLabel = new JLabel("轮次：0");
+        UIStyles.setFont(roundLabel, 11f, Font.PLAIN);
+        roundLabel.setForeground(UIStyles.hintColor());
+        roundLabel.setAlignmentY(Component.CENTER_ALIGNMENT);
+        row.add(roundLabel);
+        row.add(Box.createHorizontalStrut(8));
+
+        tokenLabel = new JLabel(TokenUsageTracker.instance().snapshot().summary());
+        UIStyles.setFont(tokenLabel, 10f, Font.PLAIN);
+        tokenLabel.setForeground(UIStyles.hintColor());
+        tokenLabel.setAlignmentY(Component.CENTER_ALIGNMENT);
+        row.add(tokenLabel);
+        // USAGE 事件到达时即时刷新（此前只在 setOrganizerPhase/buildUi 时读一次快照，
+        // 分析运行中永远显示 0；被动状态栏有自己的 listener，这里给主动面板接同一份）
+        TokenUsageTracker.instance().setListener(snapshot ->
+                SwingUtilities.invokeLater(() -> {
+                    if (tokenLabel != null) tokenLabel.setText(snapshot.summary());
+                }));
+
         row.add(Box.createHorizontalGlue());
-        return row;
+        bar.add(row, BorderLayout.CENTER);
+
+        // 停止按钮：分析中/整理中始终可见可点，级联停掉主动 agent + 整理 agent + 排队的下一轮。
+        stopLoopButton = new JButton("停止");
+        stopLoopButton.setToolTipText("停止当前主动分析 / 整理 agent / Loop 循环");
+        UIStyles.styleSecondary(stopLoopButton);
+        stopLoopButton.setMargin(new Insets(1, 8, 1, 8));
+        stopLoopButton.setFocusable(false);
+        stopLoopButton.setVisible(false);
+        stopLoopButton.addActionListener(e -> {
+            Runnable action = stopLoopAction;
+            if (action != null) {
+                action.run();
+            } else {
+                stopAnalysis();
+            }
+        });
+        bar.add(stopLoopButton, BorderLayout.EAST);
+        statusBar = bar;
+        return bar;
     }
 
     /** 输入框自适应行数范围 */
@@ -741,8 +700,8 @@ public class ActiveAnalysisPanel extends JPanel {
             String host = extractHost(url);
             detail = (host.isEmpty() ? "" : "Host: " + host + " · ") + "报文 " + httpContent.length() + " 字节";
         } else {
-            targetDesc = "自由对话模式";
-            detail = "未选择请求";
+            targetDesc = "自由对话";
+            detail = "";
         }
         updateTargetInfo(targetDesc, detail);
         if (requestData == null && scanResult == null) {
@@ -762,6 +721,7 @@ public class ActiveAnalysisPanel extends JPanel {
     private void startAnalysisWorker(String httpContent, String userPrompt, String targetDesc,
                                      String detail, String method, String url, boolean hasRequest) {
         isAnalyzing = true;
+        signaledOrganizerRun = null;
         lastHttpContent = httpContent == null ? "" : httpContent;
         lastTargetDesc = targetDesc == null ? "" : targetDesc;
         lastDetail = detail == null ? "" : detail;
@@ -805,7 +765,7 @@ public class ActiveAnalysisPanel extends JPanel {
         if (httpContent != null && httpContent.length() > HttpFormatter.DEFAULT_MAX_LENGTH) {
             timeline.addSystem("HTTP 内容过长（" + httpContent.length() + " 字符），完整报文已缓存，提示词仅含预览与 fileId");
         }
-        currentAssistant = timeline.startAssistant("主动分析 · 第 " + activeRound + " 轮");
+        currentAssistant = timeline.startAssistant("主动分析");
         final ChatTimeline.AssistantBlock block = currentAssistant;
         final long startTime = System.currentTimeMillis();
 
@@ -858,7 +818,8 @@ public class ActiveAnalysisPanel extends JPanel {
                                 updateLoopPolicyLabel();
                             });
                         }
-                        if (cb != null && apiClient != null && loopEnabled) {
+                        // Loop 关闭也要交接：整理 agent 负责把证据入图并出报告，只是不再续跑
+                        if (cb != null && apiClient != null) {
                             AgentApiClient.CompletedRun completedRun = apiClient.getLastCompletedRun();
                             if (completedRun != null) {
                                 roundTags.put(completedRun, runTag);
@@ -949,11 +910,11 @@ public class ActiveAnalysisPanel extends JPanel {
             }
             timeline.addSystem("[输出已中断]");
             notifyStateChanged();
+            resetOrganizerUiState();
             api.logging().logToOutput("用户中断了AI分析");
         } else {
             // worker 已结束但整理 agent 还在跑：单独停整理链
-            organizerRunning = false;
-            updateStopButtonState();
+            resetOrganizerUiState();
         }
     }
 
@@ -976,7 +937,17 @@ public class ActiveAnalysisPanel extends JPanel {
             currentAssistant = null;
         }
         timeline.clear();
+        resetOrganizerUiState();
         if (apiClient != null) apiClient.clearContext();
+    }
+
+    /** 清空/停止后复位整理阶段文案与停止按钮（整理线程可能不再投递终态阶段）。 */
+    private void resetOrganizerUiState() {
+        signaledOrganizerRun = null;
+        lastOrganizerTag = null;
+        organizerRunning = false;
+        if (phaseLabel != null) phaseLabel.setText("阶段：空闲");
+        updateStopButtonState();
     }
 
     // ================= 状态 / 事件 =================
@@ -984,7 +955,7 @@ public class ActiveAnalysisPanel extends JPanel {
     private void updateTargetInfo(String targetDesc, String detail) {
         SwingUtilities.invokeLater(() -> {
             if (targetLabel != null) {
-                targetLabel.setText(targetDesc == null || targetDesc.isEmpty() ? "自由对话模式" : targetDesc);
+                targetLabel.setText(targetDesc == null || targetDesc.isEmpty() ? "自由对话" : targetDesc);
             }
             if (targetDetailLabel != null) {
                 targetDetailLabel.setText(detail == null ? "" : detail);
@@ -1026,7 +997,8 @@ public class ActiveAnalysisPanel extends JPanel {
     public void setOrganizerPhase(String phase) {
         boolean running = phase != null && (phase.startsWith("整理中") || phase.startsWith("继续分析"));
         final RoundTag tag = organizerTagOrNow();
-        if (com.ai.analyzer.agent.organizer.OrganizerCoordinator.currentRoundRun() != null) {
+        if (com.ai.analyzer.agent.organizer.OrganizerCoordinator.currentRoundRun() != null
+                || signaledOrganizerRun != null) {
             lastOrganizerTag = tag;
         }
         SwingUtilities.invokeLater(() -> {
@@ -1057,10 +1029,18 @@ public class ActiveAnalysisPanel extends JPanel {
             });
     /** 最近一次来自整理线程的阶段投递所属轮次（continueWithInstruction 据此丢弃迟到的续跑）。 */
     private volatile RoundTag lastOrganizerTag;
+    /** 整理线程投递 sink 时随 runnable 带过来的本轮交接（EDT 上 ThreadLocal 已失效）。 */
+    private volatile AgentApiClient.CompletedRun signaledOrganizerRun;
 
-    /** 整理线程上：取该轮开跑时的代数；其它调用：以调用时刻为准。 */
+    /** 由工作区在投递整理事件前（仍在整理线程上）调用，把本轮交接带过线程边界。 */
+    public void noteOrganizerRun(AgentApiClient.CompletedRun run) {
+        if (run != null) signaledOrganizerRun = run;
+    }
+
+    /** 整理线程上：取该轮开跑时的代数；EDT 投递时用随 runnable 带过来的交接；其它调用：以调用时刻为准。 */
     private RoundTag organizerTagOrNow() {
         AgentApiClient.CompletedRun run = com.ai.analyzer.agent.organizer.OrganizerCoordinator.currentRoundRun();
+        if (run == null) run = signaledOrganizerRun;
         if (run != null) {
             RoundTag tag = roundTags.get(run);
             // 整理线程上但不是本面板当前代发起的轮：视为过期

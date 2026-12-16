@@ -129,4 +129,57 @@ class ModelListFetcherTest {
             }
         }).hasMessageContaining("401").hasMessageContaining("bad key");
     }
+
+    @Test
+    @DisplayName("详细解析：supported_parameters 含 reasoning → 支持思考强度")
+    void detailed_supported_parameters() {
+        List<ModelListFetcher.ModelEntry> entries = ModelListFetcher.parseModelsDetailed(
+                "{\"data\":[{\"id\":\"m1\",\"supported_parameters\":[\"tools\",\"reasoning\",\"reasoning_effort\"]}]}");
+        assertThat(entries).hasSize(1);
+        assertThat(entries.get(0).id()).isEqualTo("m1");
+        assertThat(entries.get(0).reasoningSupported()).isTrue();
+    }
+
+    @Test
+    @DisplayName("详细解析：capabilities.reasoning 对象与 efforts 列表")
+    void detailed_capabilities() {
+        List<ModelListFetcher.ModelEntry> entries = ModelListFetcher.parseModelsDetailed(
+                "{\"data\":[{\"id\":\"m2\",\"capabilities\":{\"reasoning\":{\"supported\":true},"
+                        + "\"reasoning_efforts\":[\"low\",\"high\"]}}]}");
+        assertThat(entries).hasSize(1);
+        assertThat(entries.get(0).reasoningSupported()).isTrue();
+        assertThat(entries.get(0).efforts()).containsExactly("low", "high");
+    }
+
+    @Test
+    @DisplayName("详细解析：DeepSeek/OpenCode 档位（含 extra/max/xhigh/none）按强弱顺序保留")
+    void detailed_full_effort_levels() {
+        List<ModelListFetcher.ModelEntry> entries = ModelListFetcher.parseModelsDetailed(
+                "{\"data\":[{\"id\":\"deepseek-v4.1-flash\","
+                        + "\"supported_parameters\":[\"reasoning\",\"reasoning_effort\"],"
+                        + "\"reasoning_effort\":[\"max\",\"low\",\"extra\",\"medium\",\"high\"]}]}");
+        assertThat(entries).hasSize(1);
+        assertThat(entries.get(0).reasoningSupported()).isTrue();
+        assertThat(entries.get(0).efforts()).containsExactly("low", "medium", "high", "extra", "max");
+    }
+
+    @Test
+    @DisplayName("详细解析：没有元数据时保持未知（null），不当作不支持")
+    void detailed_unknown() {
+        List<ModelListFetcher.ModelEntry> entries = ModelListFetcher.parseModelsDetailed(
+                "{\"data\":[{\"id\":\"m3\",\"object\":\"model\"}]}");
+        assertThat(entries).hasSize(1);
+        assertThat(entries.get(0).reasoningSupported()).isNull();
+        assertThat(entries.get(0).efforts()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("详细解析不改变 fetch 的 id 列表语义")
+    void detailed_matches_plain_parse() {
+        String body = "{\"models\":[{\"name\":\"b\"},{\"id\":\"a\"}]}";
+        assertThat(ModelListFetcher.parseModels(body)).containsExactly("a", "b");
+        assertThat(ModelListFetcher.parseModelsDetailed(body))
+                .extracting(ModelListFetcher.ModelEntry::id)
+                .containsExactly("a", "b");
+    }
 }

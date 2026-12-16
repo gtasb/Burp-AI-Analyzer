@@ -8,6 +8,7 @@ import com.ai.analyzer.scan.rulesmatch.PreScanFilter;
 import com.ai.analyzer.scan.rulesmatch.ScanMatch;
 import burp.api.montoya.http.message.HttpRequestResponse;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.io.File;
@@ -154,6 +155,13 @@ public class AgentApiClient {
 
     // ========== 状态标志 ==========
     private final AtomicLong streamGeneration = new AtomicLong(0);
+    /** 本轮流式期间 runtime 被配置变更作废（invalidate → shutdown）：该轮按未完成处理，不触发整理 */
+    private final AtomicBoolean streamInvalidated = new AtomicBoolean(false);
+    /** 是否有流式轮在等待完成（invalidate 判断是否打断了真实运行） */
+    private final AtomicBoolean streamInFlight = new AtomicBoolean(false);
+    /** 整理侧工具在 runtime 重建后需要恢复的设置（ScopeRoots 白名单 / 本轮交接文件） */
+    private volatile java.util.List<String> organizerScopeRoots;
+    private volatile java.nio.file.Path organizerHandoffFile;
     /** 当前正在进行的流式会话（可能为 null），供 cancelStreaming 真正取消底层 agent 执行 */
     private volatile com.ai.analyzer.agent.runtime.StreamSession currentSession;
     /** 最近一次正常完成的主动分析产出，供整理 agent 使用 */
@@ -238,6 +246,25 @@ public class AgentApiClient {
      * 传 null 解绑（测试/兜底）。重复绑定同一个 context 也会完整重置。
      */
     public void bindProject(com.ai.analyzer.project.ProjectContext ctx) {
+        bindProjectInternal(ctx, null);
+    }
+
+    /**
+     * 多会话并行：绑定项目并把会话固定为 {@code sid}（每个会话一个 ACTIVE 客户端）。
+     * 不读取「项目状态里上次的会话」——同项目多个会话互不覆盖。
+     */
+    public void bindProjectAt(com.ai.analyzer.project.ProjectContext ctx, String sid) {
+        bindProjectInternal(ctx, sid);
+    }
+
+    /**
+     * 多会话并行：绑定项目但保留客户端构造时新生成的会话 id（「新会话」入口用）。
+     */
+    public void bindProjectKeepingSession(com.ai.analyzer.project.ProjectContext ctx) {
+        bindProjectInternal(ctx, currentSessionId);
+    }
+
+    private void bindProjectInternal(com.ai.analyzer.project.ProjectContext ctx, String forcedSessionId) {
         com.ai.analyzer.project.ProjectContext old = project;
         // 先让 UI 停流并把旧项目的待保存内容写回旧项目（此时共享历史仍是旧内容）
         for (Consumer<com.ai.analyzer.project.ProjectContext> l : beforeProjectSwitchListeners) {
@@ -258,12 +285,20 @@ public class AgentApiClient {
             nextRunIsAutoRound = false;
             organizerTool = null;
             organizerGraphTool = null;
+            organizerScopeRoots = null;
+            organizerHandoffFile = null;
             cachedSystemPrompt = null;
             cachedPromptConfigHash = 0;
             unsubscribeNotes();
+            if (project != null && role == AgentRole.ACTIVE && currentSessionId != null) {
+                // 旧项目里这个会话不再由本客户端持有：解除保护（记录保留）
+                try { project.sessions().unprotect(currentSessionId); } catch (Exception ignored) { }
+            }
             project = ctx;
             projectEpoch.incrementAndGet();
-            String restored = ctx != null && role != AgentRole.ORGANIZER ? ctx.lastSessionId(role) : null;
+            String restored = forcedSessionId != null && !forcedSessionId.isBlank()
+                    ? forcedSessionId
+                    : (ctx != null && role != AgentRole.ORGANIZER ? ctx.lastSessionId(role) : null);
             if (restored != null && !restored.isBlank()) {
                 setSessionId(restored);
             } else {
@@ -381,6 +416,23 @@ public class AgentApiClient {
     }
 
     /**
+     * 整理轮的作用域白名单：记下来并应用到当前 GraphTool；runtime 之后才重建时，
+     * 新实例在注册处恢复同一白名单（否则失效的旧实例会静默失去越界保护）。
+     */
+    public void setOrganizerScope(java.util.List<String> roots) {
+        organizerScopeRoots = roots == null ? java.util.List.of() : java.util.List.copyOf(roots);
+        com.ai.analyzer.graph.GraphTool gt = organizerGraphTool;
+        if (gt != null) gt.setScopeRoots(organizerScopeRoots);
+    }
+
+    /** 整理轮交接文件：同上，runtime 重建后新 OrganizerTool 自动恢复。 */
+    public void setOrganizerHandoffFile(java.nio.file.Path handoff) {
+        organizerHandoffFile = handoff;
+        com.ai.analyzer.agent.organizer.OrganizerTool ot = organizerTool;
+        if (ot != null) ot.setHandoffFile(handoff);
+    }
+
+    /**
      * 让整理 agent 执行一轮（无 UI 需求，返回完整文本）。
      * 复用 analyzeRequestStream 的运行时/流式基础设施，但角色不是 ACTIVE，
      * 不会写 run 交接信息，也不会记录侧栏 digest。
@@ -421,6 +473,7 @@ public class AgentApiClient {
         setApiKey(snapshot.apiKey());
         setModel(snapshot.model());
         setMaxTokens(snapshot.maxTokens());
+        setThinkingEffort(snapshot.thinkingEffort());
         if (snapshot.apiProvider() != null) {
             setApiProvider(snapshot.apiProvider());
         }
@@ -636,6 +689,16 @@ public class AgentApiClient {
                 logInfo("显式 max_tokens 已更新: " + normalized);
             }
             // maxContextTokens 在构建 HarnessAgent 时固化，必须重建运行时才会生效
+            invalidateAgentScopeRuntime();
+        }
+    }
+
+    /** 模型思考强度：""（默认/不发送）/ low / medium / high */
+    public void setThinkingEffort(String thinkingEffort) {
+        String normalized = thinkingEffort == null ? "" : thinkingEffort.trim().toLowerCase();
+        if (!config.getThinkingEffort().equals(normalized)) {
+            config.setThinkingEffort(normalized);
+            logInfo("模型思考强度已更新: " + (normalized.isEmpty() ? "默认" : normalized));
             invalidateAgentScopeRuntime();
         }
     }
@@ -877,6 +940,10 @@ public class AgentApiClient {
         // 先递增代数再关闭：即使此刻另一线程正在构建 runtime，它也不会把旧配置实例发布出来
         runtimeGeneration.incrementAndGet();
         AgentScopeAgentRuntime old = agentScopeRuntime;
+        if (old != null && streamInFlight.get()) {
+            // 运行中的流被配置变更掐断：不要把它当正常完成（否则会拿半截产出触发整理）
+            streamInvalidated.set(true);
+        }
         agentScopeRuntime = null;
         asToolkit = null;
         if (old != null) {
@@ -934,7 +1001,8 @@ public class AgentApiClient {
                     config.getApiUrl(),
                     config.getModel(),
                     config.isModelSearchEnabled(),
-                    config.getCustomParameters());
+                    config.getCustomParameters(),
+                    config.getThinkingEffort());
             logInfo("AgentScope Model 已创建: " + AgentScopeModelFactory.describeConfig(
                     config.getApiProvider(), config.getApiUrl(), config.getModel(),
                     config.isModelSearchEnabled()));
@@ -973,6 +1041,10 @@ public class AgentApiClient {
             }
             if (role == AgentRole.ORGANIZER) {
                 this.organizerGraphTool = graphTool;
+                if (graphTool != null && organizerScopeRoots != null) {
+                    // runtime 重建（设置变更）后恢复本轮的整理范围白名单
+                    graphTool.setScopeRoots(organizerScopeRoots);
+                }
             }
             if (role == AgentRole.ORGANIZER) {
                 java.nio.file.Path pocsBase = ctx != null ? ctx.artifactsDir() : configuredWorkspacePath();
@@ -981,6 +1053,9 @@ public class AgentApiClient {
                             "ai-analyzer-workplace");
                 }
                 organizerTool = new com.ai.analyzer.agent.organizer.OrganizerTool(api, pocsBase);
+                if (organizerHandoffFile != null) {
+                    organizerTool.setHandoffFile(organizerHandoffFile);
+                }
                 asToolkit.registerTool(organizerTool);
                 logInfo("AgentScope OrganizerTool（Repeater/脚本/决策）已注册");
             }
@@ -1288,6 +1363,7 @@ public class AgentApiClient {
         config.setApiProvider(ApiProvider.fromDisplayName(settings.getApiProvider()));
         config.setMaxTokens(settings.getMaxTokens());
         config.setCustomParameters(settings.getCustomParameters());
+        config.setThinkingEffort(settings.getThinkingEffort());
         config.setEnableMcp(settings.isEnableMcp());
         config.setEnablePlanMode(settings.isEnablePlanMode());
         config.setCustomSystemPrompt(settings.getCustomActiveSystemPrompt());
@@ -1552,6 +1628,8 @@ public class AgentApiClient {
         final com.ai.analyzer.agent.organizer.RunTranscript transcript =
                 role == AgentRole.ACTIVE ? new com.ai.analyzer.agent.organizer.RunTranscript() : null;
 
+        streamInvalidated.set(false);
+        streamInFlight.set(true);
         com.ai.analyzer.agent.runtime.StreamSession session = runtime.chat(
                 userContent,
                 sessionId,
@@ -1682,11 +1760,13 @@ public class AgentApiClient {
             session.awaitCompletion();
         } finally {
             currentSession = null;
+            streamInFlight.set(false);
         }
         // 取消会递增 streamGeneration；错误事件单独标记；人类插话收尾且运行时没有恢复执行
-        // （没有 RESUMED）也不算“已分析”。三者都不触发轮末整理 agent。
+        // （没有 RESUMED）也不算“已分析”；运行中被配置变更作废（invalidate→shutdown）同样算未完成。
+        // 四者都不触发轮末整理 agent。
         boolean completed = isCurrentStream(streamId) && epoch == projectEpoch.get()
-                && !errored[0] && !interrupted[0];
+                && !errored[0] && !interrupted[0] && !streamInvalidated.get();
         if (completed) {
             String text = responseAcc.toString();
             lastResponseText = text;

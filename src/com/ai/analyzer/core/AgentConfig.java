@@ -25,6 +25,8 @@ public class AgentConfig {
     private boolean enableSearch = false;
     private String customParameters = "";
     private String maxTokens = "";
+    /** 模型思考强度：""（默认/不发送）/ low / medium / high */
+    private String thinkingEffort = "";
     
     // ========== MCP 配置 ==========
     private boolean enableMcp = false;
@@ -235,6 +237,8 @@ public class AgentConfig {
     public void setCustomParameters(String customParameters) { this.customParameters = customParameters != null ? customParameters : ""; }
     public String getMaxTokens() { return maxTokens != null ? maxTokens : ""; }
     public void setMaxTokens(String maxTokens) { this.maxTokens = maxTokens != null ? maxTokens : ""; }
+    public String getThinkingEffort() { return thinkingEffort != null ? thinkingEffort : ""; }
+    public void setThinkingEffort(String v) { this.thinkingEffort = v != null ? v : ""; }
     public boolean isEnableMcp() { return enableMcp; }
     public void setEnableMcp(boolean enableMcp) { this.enableMcp = enableMcp; }
     public boolean isEnableBurpMcpSendTools() { return enableBurpMcpSendTools; }

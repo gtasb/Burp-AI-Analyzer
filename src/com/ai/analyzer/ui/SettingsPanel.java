@@ -24,6 +24,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.ObjectOutputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -51,6 +52,10 @@ public class SettingsPanel {
     private JLabel modelLoadingLabel;
     private JTextField customParametersField; // 自定义参数输入框
     private JTextField maxTokensField; // 显式上下文预算输入框
+    private JComboBox<String> thinkingEffortComboBox; // 模型思考强度
+    private boolean updatingEffortCombo; // 重建档位下拉时抑制 action（避免把选中值写回客户端）
+    private JLabel thinkingEffortHintLabel; // 模型列表接口返回的思考强度能力提示
+    private final Map<String, ModelListFetcher.ModelEntry> modelEntriesById = new HashMap<>();
     private JTextField tokenBudgetField; // 扫描周期 Token 预算
     private JTextField activeMaxItersField; // 主动分析 ReAct 单轮上限
     private JTextField passiveMaxItersField; // 被动扫描 ReAct 单轮上限输入框
@@ -134,6 +139,15 @@ public class SettingsPanel {
         /** 当前项目的 AgentScope 状态目录；默认项目为 null（在 ~/.agentscope/state）。 */
         default java.nio.file.Path currentAgentStateHome() { return null; }
         default String currentProjectName() { return null; }
+        /** 对「主动分析」各个会话面板执行操作（默认只看当前选中的面板）。 */
+        default void forEachActivePanel(java.util.function.Consumer<ActiveAnalysisPanel> action) {
+            ActiveAnalysisPanel p = getActiveAnalysisPanel();
+            if (p != null) action.accept(p);
+        }
+        /** 多会话并行时所有打开会话的 agent 客户端（配置快照扇出/预热）。 */
+        default java.util.List<AgentApiClient> extraAgentClients() { return java.util.List.of(); }
+        /** 「清理 Agent 记忆」后重建所有会话运行时（上下文清空，界面轮次保留）。 */
+        default void reloadSessionsAfterPurge() { }
     }
 
     public SettingsPanel(MontoyaApi api, AgentApiClient apiClient,
@@ -438,6 +452,17 @@ public class SettingsPanel {
                             } catch (Exception ignored) {
                             }
                         }
+                        // 多会话并行：打开会话的客户端也要销毁运行时，否则会把状态写回刚删的目录
+                        for (AgentApiClient client : extraAgentClients()) {
+                            if (client == null || client == apiClient || client == sidebarApiClient
+                                    || client == organizerApiClient) {
+                                continue;
+                            }
+                            try {
+                                client.purgeAgentMemory();
+                            } catch (Exception ignored) {
+                            }
+                        }
                     }
                     for (java.nio.file.Path p : targets.getOrDefault(kind, List.of())) {
                         long size = sizeOf(p);
@@ -457,7 +482,10 @@ public class SettingsPanel {
                 try {
                     long[] result = get();
                     if (selected.stream().anyMatch(r -> r.kind() == CacheKind.AGENT_MEMORY)) {
-                        // purge 换了会话 id：主动面板的下拉/时间线必须跟上，否则下一轮写进旧会话记录
+                        // purge 换了会话 id：多会话工作区重建运行时，否则下一轮写进旧会话状态
+                        if (host != null) {
+                            host.reloadSessionsAfterPurge();
+                        }
                         ActiveAnalysisPanel active = activeAnalysisPanel != null ? activeAnalysisPanel
                                 : (host != null ? host.getActiveAnalysisPanel() : null);
                         if (active != null) {
@@ -1119,6 +1147,35 @@ public class SettingsPanel {
         modelLoadingLabel.setForeground(new Color(0x2a7de1));
         modelButtons.add(modelLoadingLabel);
         panel.add(modelButtons, gbc);
+        modelComboBox.addActionListener(e -> updateThinkingEffortHint());
+
+        // 模型思考强度：默认不发送，low/medium/high 按 provider 映射到 reasoning_effort / thinking_budget
+        row++;
+        gbc.gridx = 0; gbc.gridy = row; gbc.gridwidth = 1;
+        gbc.fill = GridBagConstraints.NONE; gbc.weightx = 0;
+        panel.add(new JLabel("思考强度:"), gbc);
+        gbc.gridx = 1; gbc.gridwidth = 2; gbc.fill = GridBagConstraints.NONE; gbc.weightx = 0;
+        JPanel effortPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        thinkingEffortComboBox = new JComboBox<>(new String[]{
+                EFFORT_DEFAULT_LABEL, labelFromEffort("low"), labelFromEffort("medium"), labelFromEffort("high")});
+        thinkingEffortComboBox.setPreferredSize(new Dimension(170, 26));
+        thinkingEffortComboBox.setToolTipText("<html>模型思考强度（reasoning effort）：<br/>"
+                + "OpenAI 兼容 / OpenCode / DeepSeek：顶层 reasoning_effort<br/>"
+                + "（网关支持 none / minimal / low / medium / high / extra / xhigh / max；<br/>"
+                + "模型元数据声明了档位时会自动扩展下拉）<br/>"
+                + "DashScope：enable_thinking=true，thinking_budget = 1024 / 4096 / 8192（超出 high 的档位统一 8192）<br/>"
+                + "Anthropic：AgentScope 2.0.5 会丢失 thinking 签名，暂不下发（选择后仅记录日志）</html>");
+        thinkingEffortComboBox.addActionListener(e -> {
+            if (updatingEffortCombo) return;
+            apiClient.setThinkingEffort(effortFromLabel((String) thinkingEffortComboBox.getSelectedItem()));
+        });
+        effortPanel.add(thinkingEffortComboBox);
+        thinkingEffortHintLabel = new JLabel("");
+        thinkingEffortHintLabel.setFont(new Font("Microsoft YaHei", Font.PLAIN, 11));
+        thinkingEffortHintLabel.setForeground(new Color(0x666666));
+        effortPanel.add(thinkingEffortHintLabel);
+        panel.add(effortPanel, gbc);
+        gbc.gridwidth = 1;
 
         // max_tokens
         row++;
@@ -1217,7 +1274,19 @@ public class SettingsPanel {
         gbc.weighty = 1.0; gbc.fill = GridBagConstraints.BOTH;
         panel.add(new JLabel(), gbc);
 
-        return panel;
+        // 表单限宽并左对齐：GridBagLayout 的第 1 列 weightx=1.0 会把输入框拉伸到整个窗口宽度，
+        // 宽屏下既难看也难对齐。把表单固定为 700px 宽放进左上角，内容超高时可滚动。
+        panel.setPreferredSize(new Dimension(700, panel.getPreferredSize().height));
+        JPanel holder = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+        holder.add(panel);
+        JScrollPane scroll = new JScrollPane(holder,
+                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+        scroll.setBorder(BorderFactory.createEmptyBorder());
+        scroll.getVerticalScrollBar().setUnitIncrement(16);
+        JPanel wrapper = new JPanel(new BorderLayout());
+        wrapper.add(scroll, BorderLayout.CENTER);
+        return wrapper;
     }
 
     private void refreshApiProfileCombo() {
@@ -1349,17 +1418,22 @@ public class SettingsPanel {
             modelLoadingLabel.setText("获取中…");
         }
         new Thread(() -> {
-            String result = fetchModelList(provider, apiUrl, apiKey);
+            java.util.List<ModelListFetcher.ModelEntry> entries = fetchModelEntries(provider, apiUrl, apiKey);
             SwingUtilities.invokeLater(() -> {
                 if (modelLoadingLabel != null) {
                     modelLoadingLabel.setText("");
                 }
-                if (result == null || result.isEmpty()) {
+                if (entries == null || entries.isEmpty()) {
                     api.logging().logToOutput("[Settings] 未能从当前 API 获取模型列表（请检查 URL / Key / 网络）");
                     return;
                 }
                 String current = getModelText();
-                java.util.List<String> list = java.util.Arrays.asList(result.split("\n"));
+                java.util.List<String> list = new ArrayList<>();
+                modelEntriesById.clear();
+                for (ModelListFetcher.ModelEntry entry : entries) {
+                    list.add(entry.id());
+                    modelEntriesById.put(entry.id(), entry);
+                }
                 String prevSelected = null;
                 Object sel = modelComboBox.getSelectedItem();
                 if (sel != null) prevSelected = String.valueOf(sel);
@@ -1379,24 +1453,124 @@ public class SettingsPanel {
                         }
                     }
                 }
+                updateThinkingEffortHint();
                 api.logging().logToOutput("[Settings] 获取到 " + list.size() + " 个可用模型");
             });
         }, "fetch-models").start();
     }
 
-    /** 同步调模型列表接口，返回每行一个模型名的字符串；失败返回空串。 */
-    private String fetchModelList(String provider, String apiUrl, String apiKey) {
+    /** 同步调模型列表接口，返回条目（含思考强度能力提示）；失败返回空列表。 */
+    private java.util.List<ModelListFetcher.ModelEntry> fetchModelEntries(String provider, String apiUrl, String apiKey) {
         try {
-            java.util.List<String> models = ModelListFetcher.fetch(provider, apiUrl, apiKey);
+            java.util.List<ModelListFetcher.ModelEntry> models = ModelListFetcher.fetchModelsDetailed(provider, apiUrl, apiKey);
             if (models.isEmpty()) {
                 api.logging().logToError("[Settings] 模型列表响应为空: "
                         + ModelListFetcher.endpoint(provider, apiUrl));
-                return "";
+                return java.util.Collections.emptyList();
             }
-            return String.join("\n", models);
+            return models;
         } catch (Exception e) {
             api.logging().logToError("[Settings] 获取模型列表失败: " + e.getMessage());
-            return "";
+            return java.util.Collections.emptyList();
+        }
+    }
+
+    static final String EFFORT_DEFAULT_LABEL = "默认（不发送）";
+
+    /** 下拉标签 → 存储值（"" / none / minimal / low / medium / high / extra / xhigh / max）。 */
+    static String effortFromLabel(String label) {
+        if (label == null) return "";
+        String l = label.trim();
+        int open = l.lastIndexOf('(');
+        int close = l.lastIndexOf(')');
+        if (open >= 0 && close > open) {
+            String code = l.substring(open + 1, close).trim().toLowerCase(java.util.Locale.ROOT);
+            if (!code.isEmpty()) return code;
+        }
+        // 兼容旧版纯中文标签
+        switch (l) {
+            case "低": return "low";
+            case "中": return "medium";
+            case "高": return "high";
+            default: return "";
+        }
+    }
+
+    static String labelFromEffort(String effort) {
+        if (effort == null) return EFFORT_DEFAULT_LABEL;
+        switch (effort.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "none": return "不思考 (none)";
+            case "minimal": return "最少 (minimal)";
+            case "low": return "低 (low)";
+            case "medium": return "中 (medium)";
+            case "high": return "高 (high)";
+            case "extra": return "额外 (extra)";
+            case "xhigh": return "极高 (xhigh)";
+            case "max": return "最高 (max)";
+            default: return EFFORT_DEFAULT_LABEL;
+        }
+    }
+
+    /**
+     * 模型元数据声明了可选档位时，重建下拉为「默认 + 网关声明的档位」；
+     * 没有元数据时回退静态 低/中/高（用户 2026-12-14 的选择）。
+     * 已选档位即使不在新列表里也保留，避免切模型时丢失配置。
+     */
+    private void refreshThinkingEffortOptions(ModelListFetcher.ModelEntry entry) {
+        if (thinkingEffortComboBox == null) return;
+        java.util.List<String> levels = entry != null && Boolean.TRUE.equals(entry.reasoningSupported())
+                && !entry.efforts().isEmpty()
+                ? entry.efforts() : java.util.List.of("low", "medium", "high");
+        String current = effortFromLabel((String) thinkingEffortComboBox.getSelectedItem());
+        java.util.List<String> labels = new ArrayList<>();
+        labels.add(EFFORT_DEFAULT_LABEL);
+        for (String e : levels) {
+            String l = labelFromEffort(e);
+            if (!labels.contains(l)) labels.add(l);
+        }
+        if (!current.isEmpty() && !labels.contains(labelFromEffort(current))) {
+            labels.add(labelFromEffort(current));
+        }
+        boolean same = labels.size() == thinkingEffortComboBox.getItemCount();
+        for (int i = 0; same && i < labels.size(); i++) {
+            same = labels.get(i).equals(thinkingEffortComboBox.getItemAt(i));
+        }
+        if (same) return;
+        updatingEffortCombo = true;
+        try {
+            thinkingEffortComboBox.removeAllItems();
+            for (String l : labels) thinkingEffortComboBox.addItem(l);
+            thinkingEffortComboBox.setSelectedItem(labelFromEffort(current));
+        } finally {
+            updatingEffortCombo = false;
+        }
+    }
+
+    /**
+     * 模型列表接口若返回了思考强度能力（OpenRouter 风格 supported_parameters、
+     * capabilities、reasoning_effort 列表等），在「思考强度」旁给出提示并扩展下拉档位；
+     * 没有元数据时明确告诉用户手动选择即可，下拉始终可用。
+     */
+    private void updateThinkingEffortHint() {
+        if (thinkingEffortHintLabel == null) return;
+        String model = getModelText();
+        ModelListFetcher.ModelEntry entry = modelEntriesById.get(model);
+        refreshThinkingEffortOptions(entry);
+        if (entry == null) {
+            thinkingEffortHintLabel.setText("");
+            return;
+        }
+        if (Boolean.TRUE.equals(entry.reasoningSupported())) {
+            String levels = entry.efforts().isEmpty()
+                    ? "low/medium/high" : String.join("/", entry.efforts());
+            thinkingEffortHintLabel.setText("API 元数据：支持思考强度（" + levels + "）");
+            thinkingEffortHintLabel.setForeground(new Color(0x1f7a3d));
+        } else if (Boolean.FALSE.equals(entry.reasoningSupported())) {
+            thinkingEffortHintLabel.setText("API 元数据：未声明思考强度支持（仍可手动选择）");
+            thinkingEffortHintLabel.setForeground(new Color(0x8a6d1f));
+        } else {
+            thinkingEffortHintLabel.setText("API 未提供思考强度元数据（手动选择即可）");
+            thinkingEffortHintLabel.setForeground(new Color(0x666666));
         }
     }
 
@@ -1447,9 +1621,9 @@ public class SettingsPanel {
         // 双向同步：这里改了要立即刷主动面板的「Loop 模式」框——否则面板框停在旧状态，
         // 看着开实际关（用户 2026-11-21 反馈的勾选框 bug 根源之一）。
         organizerAutoContinueCheckBox.addActionListener(e -> {
-            ActiveAnalysisPanel active = host != null ? host.getActiveAnalysisPanel() : null;
-            if (active != null) {
-                active.syncLoopCheckbox(organizerAutoContinueCheckBox.isSelected());
+            final boolean selected = organizerAutoContinueCheckBox.isSelected();
+            if (host != null) {
+                host.forEachActivePanel(p -> p.syncLoopCheckbox(selected));
             }
         });
         panel.add(organizerAutoContinueCheckBox, gbc);
@@ -2280,6 +2454,26 @@ public class SettingsPanel {
                 organizerApiClient.setPreScanFilterManager(preScanFilterManager);
             }
         }
+        // 多会话并行：所有打开会话的 ACTIVE/ORGANIZER 客户端都要跟上同一份配置
+        for (AgentApiClient client : extraAgentClients()) {
+            if (client == null || client == apiClient || client == sidebarApiClient
+                    || client == organizerApiClient) {
+                continue;
+            }
+            client.applySnapshot(snapshot);
+            if (preScanFilterManager != null) {
+                client.setPreScanFilterManager(preScanFilterManager);
+            }
+        }
+    }
+
+    private java.util.List<AgentApiClient> extraAgentClients() {
+        try {
+            java.util.List<AgentApiClient> list = host != null ? host.extraAgentClients() : null;
+            return list != null ? list : java.util.List.of();
+        } catch (Exception e) {
+            return java.util.List.of();
+        }
     }
 
     private void syncApiConfigToPassiveScan() {
@@ -2345,6 +2539,7 @@ public class SettingsPanel {
             settings.setActiveMaxIters(getActiveMaxIters());
             settings.setPassiveMaxIters(getPassiveMaxIters());
             settings.setCustomParameters(customParametersField.getText().trim());
+            settings.setThinkingEffort(effortFromLabel((String) thinkingEffortComboBox.getSelectedItem()));
             settings.setApiProfiles(apiProfiles);
             settings.setBurpMcpAuthorization(burpMcpAuthorizationField != null ? burpMcpAuthorizationField.getText().trim() : "");
             // 设置直接查找知识库选项
@@ -2487,6 +2682,7 @@ public class SettingsPanel {
             apiClient.setMaxTokens(maxTokensField.getText().trim());
             apiClient.setActiveMaxIters(getActiveMaxIters());
             apiClient.setCustomParameters(customParametersField.getText().trim());
+            apiClient.setThinkingEffort(settings.getThinkingEffort());
             if (passiveScanManager != null && passiveScanManager.getApiClient() != null) {
                 PassiveScanApiClient psClient = passiveScanManager.getApiClient();
                 psClient.setApiProvider((String) apiProviderComboBox.getSelectedItem());
@@ -2495,6 +2691,7 @@ public class SettingsPanel {
                 psClient.setModel(getModelText());
                 psClient.setMaxTokens(maxTokensField.getText().trim());
                 psClient.setCustomParameters(customParametersField.getText().trim());
+                psClient.setThinkingEffort(settings.getThinkingEffort());
             }
             syncApiConfigToSidebar();
 
@@ -2579,6 +2776,13 @@ public class SettingsPanel {
                 if (passiveScanManager != null) {
                     passiveScanManager.getApiClient().warmup();
                 }
+                // 多会话并行：预热所有打开会话的运行时（不发送 LLM 请求）
+                for (AgentApiClient client : extraAgentClients()) {
+                    try {
+                        if (client != null) client.warmup();
+                    } catch (Exception ignored) {
+                    }
+                }
                 api.logging().logToOutput("[Warmup] AgentScope 运行时预热完成");
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -2618,6 +2822,10 @@ public class SettingsPanel {
             passiveMaxItersField.setText(String.valueOf(settings.getPassiveMaxIters()));
         }
         customParametersField.setText(settings.getCustomParameters());
+        if (thinkingEffortComboBox != null) {
+            thinkingEffortComboBox.setSelectedItem(labelFromEffort(settings.getThinkingEffort()));
+        }
+        apiClient.setThinkingEffort(settings.getThinkingEffort());
         apiProfiles.clear();
         apiProfiles.addAll(settings.getApiProfiles());
         refreshApiProfileCombo();
@@ -2628,6 +2836,7 @@ public class SettingsPanel {
         if (activeAnalysisPanel != null) {
             activeAnalysisPanel.setPlanModeSelected(settings.isEnablePlanMode());
         }
+        host.forEachActivePanel(p -> p.setPlanModeSelected(settings.isEnablePlanMode()));
         apiClient.setEnablePlanMode(settings.isEnablePlanMode());
         host.setPromptTextForAllModes(settings.getUserPrompt());
         enableSearchCheckBox.setSelected(settings.isEnableSearch());
@@ -2772,9 +2981,9 @@ public class SettingsPanel {
         if (organizerAutoContinueCheckBox != null) {
             organizerAutoContinueCheckBox.setSelected(settings.isOrganizerAutoContinue());
             // 同步主动面板的「Loop 模式」框（applySettings 不触发 ActionEvent，要手动推）
-            ActiveAnalysisPanel active = host != null ? host.getActiveAnalysisPanel() : null;
-            if (active != null) {
-                active.syncLoopCheckbox(settings.isOrganizerAutoContinue());
+            if (host != null) {
+                final boolean loopEnabled = settings.isOrganizerAutoContinue();
+                host.forEachActivePanel(p -> p.syncLoopCheckbox(loopEnabled));
             }
         }
         if (organizerRoundsSpinner != null) {
@@ -2903,9 +3112,17 @@ public class SettingsPanel {
         apiClient.setModel(getModelText());
         apiClient.setCustomParameters(customParametersField.getText().trim());
         apiClient.setMaxTokens(maxTokensField.getText().trim());
+        apiClient.setThinkingEffort(effortFromLabel(
+                thinkingEffortComboBox == null ? null : (String) thinkingEffortComboBox.getSelectedItem()));
         com.ai.analyzer.util.TokenUsageTracker.instance().setBudget(parseTokenBudget(tokenBudgetField.getText()));
         apiClient.setEnableSearch(enableSearchCheckBox.isSelected());
         syncApiConfigToSidebar();
+    }
+
+    /** 当前 UI 选择的思考强度（"" / low / medium / high）。 */
+    public String getThinkingEffort() {
+        return effortFromLabel(
+                thinkingEffortComboBox == null ? null : (String) thinkingEffortComboBox.getSelectedItem());
     }
 
     public void setPassiveScanManager(PassiveScanManager mgr) {

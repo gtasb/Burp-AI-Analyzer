@@ -47,8 +47,12 @@ public final class OrganizerCoordinator {
     private volatile int continuationCount = 0;
     private volatile String lastInstruction = "";
     private volatile String lastGaps = "";
-    /** 整理进行中又完成了一轮主动分析：保留最新一轮，整理结束后接着处理 */
-    private volatile AgentApiClient.CompletedRun pendingRun;
+    /** 整理进行中又完成了一轮主动分析：保留最新一轮，整理结束后接着处理。 */
+    private record PendingRun(AgentApiClient.CompletedRun run, long gen) {
+    }
+
+    /** 入队时带上当时的循环代数：出队用入队代数判定，避免被 resetLoop 之后的新循环误当成自己的轮。 */
+    private volatile PendingRun pending;
     /**
      * 循环台账：每轮整理的决策由代码记录，每轮原样放进提示词。
      * 取代旧的「每 10 轮重置整理会话」——会话长度交给 Harness 的摘要式压缩
@@ -118,7 +122,8 @@ public final class OrganizerCoordinator {
     }
 
     public boolean isRunning() {
-        return running.get();
+        // pendingRun != null 表示刚完成的一轮还没交给整理线程（交接在途），同样算占用中
+        return running.get() || pending != null;
     }
 
     /** 当前线程正在整理的那一轮（整理线程上调用 sink 时非空），供 UI 把投递与「开跑时的界面代数」对账。 */
@@ -145,14 +150,14 @@ public final class OrganizerCoordinator {
     public boolean awaitIdle(long timeoutMs) {
         long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
         synchronized (idleLock) {
-            while (running.get()) {
+            while (running.get() || pending != null) {
                 long left = deadline - System.currentTimeMillis();
                 if (left <= 0) return false;
                 try {
                     idleLock.wait(Math.min(left, 100));
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    return !running.get();
+                    return !running.get() && pending == null;
                 }
             }
             return true;
@@ -170,6 +175,8 @@ public final class OrganizerCoordinator {
     public void resetLoop() {
         // 递增代数：仍在跑的旧轮之后不得投递报告/续跑
         generation.incrementAndGet();
+        // 新循环不认上一循环排队中的交接（代数已作废，这里同步清掉避免占 isRunning）
+        pending = null;
         continuationCount = 0;
         stopped.set(false);
         lastInstruction = "";
@@ -181,7 +188,7 @@ public final class OrganizerCoordinator {
     public void stop() {
         stopped.set(true);
         generation.incrementAndGet();
-        pendingRun = null;
+        pending = null;
         // 真正打断正在运行的整理轮：cancelStreaming 现在会取消 runtime 当前活跃轮
         // （历史 bug：旧的取消只对已结束的轮次生效，用户按停止后整理轮照样跑完）
         try {
@@ -193,7 +200,7 @@ public final class OrganizerCoordinator {
     /** 主动分析正常完成后调用；异步执行，不阻塞 EDT。 */
     public void onActiveRunCompleted(AgentApiClient.CompletedRun run) {
         if (run == null || organizerClient == null) return;
-        pendingRun = run;
+        pending = new PendingRun(run, generation.get());
         startWorkerIfIdle();
     }
 
@@ -204,15 +211,16 @@ public final class OrganizerCoordinator {
         }
         Thread t = new Thread(() -> {
             try {
-                AgentApiClient.CompletedRun next;
-                while (!stopped.get() && (next = pendingRun) != null) {
-                    pendingRun = null;
-                    long gen = generation.get();
-                    CURRENT_RUN.set(next);
+                PendingRun next;
+                while (!stopped.get() && (next = pending) != null) {
+                    pending = null;
+                    long gen = next.gen;
+                    AgentApiClient.CompletedRun nextRun = next.run;
+                    CURRENT_RUN.set(nextRun);
                     try {
-                        organize(next, gen);
+                        organize(nextRun, gen);
                     } catch (Exception e) {
-                        if (isLive(gen) && isCurrent(next)) {
+                        if (isLive(gen) && isCurrent(nextRun)) {
                             onReport.accept(new Report("整理 agent 执行失败: " + e.getMessage(), null));
                         }
                     } finally {
@@ -225,7 +233,7 @@ public final class OrganizerCoordinator {
                     idleLock.notifyAll();
                 }
                 // 竞态：退出循环与 running=false 之间新到的一轮不能丢
-                if (!stopped.get() && pendingRun != null) {
+                if (!stopped.get() && pending != null) {
                     startWorkerIfIdle();
                 }
             }
@@ -271,11 +279,8 @@ public final class OrganizerCoordinator {
         // 与 Cairn 的 project 隔离同思路——执行器只能看到自己项目的图。自由对话轮没有明确
         // 目标 URL 时退化为「允许本轮 prompt 里出现过的 host」，完全提取不出才放开（不限）。
         String scopeRoot = deriveScopeRoot(run);
-        var graphToolAtStart = organizer.getOrganizerGraphTool();
-        if (graphToolAtStart != null) {
-            // 每轮无条件设置：本轮无目标时清空，避免沿用上一轮（可能是别的站）的白名单
-            graphToolAtStart.setScopeRoots(scopeRoot == null ? java.util.List.of() : java.util.List.of(scopeRoot));
-        }
+        // 每轮无条件设置（含空列表=不限）：通过客户端设置，runtime 在轮中被重建时新 GraphTool 也能恢复
+        organizer.setOrganizerScope(scopeRoot == null ? java.util.List.of() : java.util.List.of(scopeRoot));
         if (scopeRoot != null) {
             eventSink.accept("本轮整理范围: " + scopeRoot);
         }
@@ -290,9 +295,8 @@ public final class OrganizerCoordinator {
 
         phaseSink.accept("整理中（第 " + (continuationCount + 1) + " 轮）");
         Path handoff = saveHandoff(run);
-        if (tool != null) {
-            tool.setHandoffFile(handoff);
-        }
+        // 与作用域一样走客户端：轮中 runtime 重建后的新 OrganizerTool 也能读到交接文件
+        organizer.setOrganizerHandoffFile(handoff);
         String prompt = buildPrompt(run, handoff);
         StringBuilder organizerText = new StringBuilder();
         java.util.function.Consumer<String> behavior = msg -> {
@@ -424,6 +428,8 @@ public final class OrganizerCoordinator {
             eventSink.accept("整理完成：继续分析");
             phaseSink.accept("继续分析（第 " + (continuationCount + 1) + " 轮）");
             eventSink.accept("下一步指令: " + truncate(instruction, 300));
+            // 投递前再确认一次：事件投递期间可能已被 stop/resetLoop 作废
+            if (!isLive(gen) || !isCurrent(run)) return;
             continueActive.accept(instruction);
             return;
         }

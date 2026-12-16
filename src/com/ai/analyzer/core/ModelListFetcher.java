@@ -101,6 +101,28 @@ public final class ModelListFetcher {
      */
     public static List<String> fetch(String provider, String apiUrl, String apiKey)
             throws IOException, InterruptedException {
+        return parseModels(fetchBody(provider, apiUrl, apiKey));
+    }
+
+    /**
+     * 模型条目 + 尽力而为的思考强度能力元数据。
+     * {@code reasoningSupported} 为 null 表示该 provider/网关没有提供可判定的元数据（未知，不是不支持）；
+     * {@code efforts} 为元数据里声明的可选强度（通常为空，UI 仍应允许手动选择）。
+     */
+    public record ModelEntry(String id, Boolean reasoningSupported, List<String> efforts) {
+        public ModelEntry(String id) {
+            this(id, null, List.of());
+        }
+    }
+
+    /** 同 {@link #fetch}，但保留每条模型的思考强度能力提示（大多数官方 /models 并不提供）。 */
+    public static List<ModelEntry> fetchModelsDetailed(String provider, String apiUrl, String apiKey)
+            throws IOException, InterruptedException {
+        return parseModelsDetailed(fetchBody(provider, apiUrl, apiKey));
+    }
+
+    private static String fetchBody(String provider, String apiUrl, String apiKey)
+            throws IOException, InterruptedException {
         // OpenCode 匿名通道无需 key（凭证固定 public；/models 仅需 Bearer + UA）
         boolean anon = "OpenCode 匿名(免费)".equals(provider);
         if (!anon && (apiKey == null || apiKey.isBlank())) {
@@ -139,7 +161,7 @@ public final class ModelListFetcher {
             throw new IOException("模型列表接口 HTTP " + resp.statusCode() + " @ " + endpoint
                     + "；响应: " + truncate(resp.body(), 500));
         }
-        return parseModels(resp.body());
+        return resp.body();
     }
 
     /** 同主机、同端口，且不从 https 降级为 http。 */
@@ -204,6 +226,153 @@ public final class ModelListFetcher {
             }
         }
         return null;
+    }
+
+    /** 解析模型条目及其思考强度能力提示（尽力而为：缺失即视为未知）。 */
+    static List<ModelEntry> parseModelsDetailed(String body) {
+        List<ModelEntry> entries = new ArrayList<>();
+        if (body == null || body.isBlank()) {
+            return entries;
+        }
+        JsonElement root = JsonParser.parseString(body);
+        List<JsonObject> objects = new ArrayList<>();
+        if (root.isJsonArray()) {
+            for (JsonElement el : root.getAsJsonArray()) {
+                if (el.isJsonObject()) objects.add(el.getAsJsonObject());
+            }
+        } else if (root.isJsonObject()) {
+            JsonObject obj = root.getAsJsonObject();
+            JsonArray arr = null;
+            if (obj.has("data") && obj.get("data").isJsonArray()) {
+                arr = obj.getAsJsonArray("data");
+            } else if (obj.has("models") && obj.get("models").isJsonArray()) {
+                arr = obj.getAsJsonArray("models");
+            }
+            if (arr != null) {
+                for (JsonElement el : arr) {
+                    if (el.isJsonObject()) objects.add(el.getAsJsonObject());
+                }
+            }
+        }
+        for (JsonObject o : objects) {
+            String id = firstString(o, "id", "name");
+            if (id == null || id.isBlank() || entries.stream().anyMatch(e -> e.id().equals(id))) {
+                continue;
+            }
+            ReasoningInfo info = reasoningInfo(o);
+            entries.add(new ModelEntry(id, info.supported, info.efforts));
+        }
+        entries.sort((a, b) -> a.id().compareTo(b.id()));
+        return entries;
+    }
+
+    private static final class ReasoningInfo {
+        Boolean supported;
+        List<String> efforts = List.of();
+    }
+
+    /**
+     * 从各家网关五花八门的元数据里嗅探「是否支持思考强度」：
+     * OpenRouter 风格 supported_parameters、capabilities 对象、直接布尔字段、
+     * reasoning_effort(s)/efforts 列表等。全部缺失时保持 null（未知）。
+     */
+    private static ReasoningInfo reasoningInfo(JsonObject o) {
+        ReasoningInfo info = new ReasoningInfo();
+        // 1) supported_parameters: ["reasoning", "reasoning_effort", ...]
+        JsonElement sp = o.get("supported_parameters");
+        if (sp != null && sp.isJsonArray()) {
+            for (JsonElement el : sp.getAsJsonArray()) {
+                if (!el.isJsonPrimitive()) continue;
+                String p = el.getAsString().toLowerCase(java.util.Locale.ROOT);
+                if (p.contains("reasoning") || p.equals("thinking")) {
+                    info.supported = Boolean.TRUE;
+                }
+            }
+        }
+        // 2) capabilities 对象（布尔或嵌套 reasoning 对象）
+        JsonElement caps = o.get("capabilities");
+        if (caps != null && caps.isJsonObject()) {
+            JsonObject c = caps.getAsJsonObject();
+            for (String k : new String[]{"reasoning", "thinking", "supports_reasoning", "extended_thinking"}) {
+                JsonElement v = c.get(k);
+                if (v == null || v.isJsonNull()) continue;
+                if (v.isJsonPrimitive() && v.getAsJsonPrimitive().isBoolean()) {
+                    if (v.getAsBoolean()) info.supported = Boolean.TRUE;
+                } else if (v.isJsonObject()) {
+                    JsonElement s = v.getAsJsonObject().get("supported");
+                    if (s != null && s.isJsonPrimitive() && s.getAsJsonPrimitive().isBoolean() && s.getAsBoolean()) {
+                        info.supported = Boolean.TRUE;
+                    }
+                }
+            }
+            collectEfforts(c.get("reasoning_efforts"), info);
+            JsonElement r = c.get("reasoning");
+            if (r != null && r.isJsonObject()) {
+                collectEfforts(r.getAsJsonObject().get("efforts"), info);
+            }
+        }
+        // 3) 顶层直接布尔字段
+        for (String k : new String[]{"reasoning", "thinking", "supports_reasoning", "supports_thinking"}) {
+            JsonElement v = o.get(k);
+            if (v != null && v.isJsonPrimitive() && v.getAsJsonPrimitive().isBoolean() && v.getAsBoolean()) {
+                info.supported = Boolean.TRUE;
+            }
+        }
+        // 4) 强度列表（字符串 / 数组 / 对象键）
+        collectEfforts(o.get("reasoning_effort"), info);
+        collectEfforts(o.get("reasoning_efforts"), info);
+        collectEfforts(o.get("efforts"), info);
+        // 5) tags/features 数组
+        for (String k : new String[]{"tags", "features"}) {
+            JsonElement v = o.get(k);
+            if (v != null && v.isJsonArray()) {
+                for (JsonElement el : v.getAsJsonArray()) {
+                    if (el.isJsonPrimitive()) {
+                        String t = el.getAsString().toLowerCase(java.util.Locale.ROOT);
+                        if (t.contains("reasoning") || t.contains("thinking")) info.supported = Boolean.TRUE;
+                    }
+                }
+            }
+        }
+        if (info.supported == null && !info.efforts.isEmpty()) {
+            info.supported = Boolean.TRUE;
+        }
+        return info;
+    }
+
+    /** 已知的思考强度档位（由弱到强）；网关返回的列表按此顺序展示。 */
+    static final List<String> EFFORT_LEVELS =
+            List.of("none", "minimal", "low", "medium", "high", "extra", "xhigh", "max");
+
+    /** 规范化为已知档位，未知返回 null。 */
+    static String normalizeEffortLevel(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        return EFFORT_LEVELS.contains(s) ? s : null;
+    }
+
+    private static void collectEfforts(JsonElement el, ReasoningInfo info) {
+        if (el == null || el.isJsonNull()) return;
+        List<String> out = new ArrayList<>(info.efforts);
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+            String s = normalizeEffortLevel(el.getAsString());
+            if (s != null) out.add(s);
+        } else if (el.isJsonArray()) {
+            for (JsonElement e : el.getAsJsonArray()) {
+                if (e.isJsonPrimitive() && e.getAsJsonPrimitive().isString()) {
+                    String s = normalizeEffortLevel(e.getAsString());
+                    if (s != null) out.add(s);
+                }
+            }
+        } else if (el.isJsonObject()) {
+            for (String k : el.getAsJsonObject().keySet()) {
+                String s = normalizeEffortLevel(k);
+                if (s != null) out.add(s);
+            }
+        }
+        info.efforts = out.stream().distinct()
+                .sorted(java.util.Comparator.comparingInt(EFFORT_LEVELS::indexOf))
+                .toList();
     }
 
     private static void addIfPresent(List<String> models, String id) {

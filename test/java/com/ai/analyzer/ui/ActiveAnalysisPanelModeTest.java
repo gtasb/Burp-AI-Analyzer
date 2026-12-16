@@ -42,23 +42,15 @@ class ActiveAnalysisPanelModeTest {
     }
 
     @Test
-    @DisplayName("折叠钮收起/展开工具区")
-    void collapseTogglesExpandedPanel() {
+    @DisplayName("头部单行：无折叠钮，目标/Loop 模式/计划模式同排常驻")
+    void headerIsSingleRow() {
         ActiveAnalysisPanel panel = newPanel();
-        // 控件行 = 含「自动继续」复选框的面板
-        java.awt.Component expanded = findPanelWithCheckbox(panel);
-        assertThat(expanded).isNotNull();
-        assertThat(expanded.isVisible()).isTrue();
-        javax.swing.JToggleButton collapse = findCollapseButton(panel);
-        assertThat(collapse).isNotNull();
-        // 折叠：控件行隐藏，箭头变 ▸
-        collapse.doClick();
-        assertThat(expanded.isVisible()).isFalse();
-        assertThat(collapse.getText()).isEqualTo("▸");
-        // 再点一次恢复
-        collapse.doClick();
-        assertThat(expanded.isVisible()).isTrue();
-        assertThat(collapse.getText()).isEqualTo("▾");
+        // 注意 JCheckBox 也继承 JToggleButton：只排除独立的折叠钮（JToggleButton 且非 JCheckBox）
+        assertThat(findCollapseToggle(panel)).isNull();
+        java.awt.Component row = findPanelWithCheckbox(panel);
+        assertThat(row).isNotNull();
+        assertThat(hasLabel(row, "自由对话")).isTrue();
+        assertThat(hasComboBox(row)).isTrue();
     }
 
     private static java.awt.Component findPanelWithCheckbox(java.awt.Container parent) {
@@ -72,14 +64,34 @@ class ActiveAnalysisPanelModeTest {
         return null;
     }
 
-    private static javax.swing.JToggleButton findCollapseButton(java.awt.Container parent) {
+    private static javax.swing.JToggleButton findCollapseToggle(java.awt.Container parent) {
         for (java.awt.Component c : parent.getComponents()) {
-            if (c instanceof javax.swing.JToggleButton tb) return tb;
+            if (c instanceof javax.swing.JToggleButton tb && !(c instanceof javax.swing.JCheckBox)) return tb;
             if (c instanceof java.awt.Container container) {
-                javax.swing.JToggleButton found = findCollapseButton(container);
+                javax.swing.JToggleButton found = findCollapseToggle(container);
                 if (found != null) return found;
             }
         }
         return null;
+    }
+
+    private static boolean hasLabel(java.awt.Component parent, String text) {
+        if (parent instanceof javax.swing.JLabel l && text.equals(l.getText())) return true;
+        if (parent instanceof java.awt.Container container) {
+            for (java.awt.Component c : container.getComponents()) {
+                if (hasLabel(c, text)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasComboBox(java.awt.Component parent) {
+        if (parent instanceof javax.swing.JComboBox<?>) return true;
+        if (parent instanceof java.awt.Container container) {
+            for (java.awt.Component c : container.getComponents()) {
+                if (hasComboBox(c)) return true;
+            }
+        }
+        return false;
     }
 }

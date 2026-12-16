@@ -38,6 +38,8 @@ public class PluginSettings implements Serializable {
     private String apiProvider = "DashScope"; // API 提供者：DashScope 或 OpenAI兼容
     private String customParameters = ""; // 用户自定义参数（JSON 格式）
     private String maxTokens = ""; // 用户显式指定上下文预算
+    /** 模型思考强度：""（默认/不发送）/ low / medium / high */
+    private String thinkingEffort = "";
     private long tokenBudgetTokens = 0; // 扫描周期 Token 预算（input+cached 口径），0=不限制
     private List<ApiProfile> apiProfiles = new ArrayList<>(); // 常用 API 配置档案
     
@@ -134,6 +136,10 @@ public class PluginSettings implements Serializable {
         if (apiProvider == null) apiProvider = "DashScope";
         if (customParameters == null) customParameters = "";
         if (maxTokens == null) maxTokens = "";
+        if (thinkingEffort == null || !(thinkingEffort.isEmpty() || thinkingEffort.equals("low")
+                || thinkingEffort.equals("medium") || thinkingEffort.equals("high"))) {
+            thinkingEffort = "";
+        }
         if (apiProfiles == null) apiProfiles = new ArrayList<>();
         if (userPrompt == null) userPrompt = "请分析这个请求中可能存在的安全漏洞，并给出渗透测试建议";
 
@@ -432,6 +438,15 @@ public class PluginSettings implements Serializable {
 
     public void setMaxTokens(String maxTokens) {
         this.maxTokens = maxTokens != null ? maxTokens : "";
+    }
+
+    /** 模型思考强度：""（默认/不发送）/ low / medium / high */
+    public String getThinkingEffort() {
+        return thinkingEffort != null ? thinkingEffort : "";
+    }
+
+    public void setThinkingEffort(String thinkingEffort) {
+        this.thinkingEffort = thinkingEffort != null ? thinkingEffort.trim().toLowerCase() : "";
     }
 
     /** Token 预算（input+cached 口径），<=0 表示不限制 */

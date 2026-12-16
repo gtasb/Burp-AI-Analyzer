@@ -197,4 +197,48 @@ class SessionStoreTest {
         // 最近写入的必然保留
         assertThat(ids).contains("s-" + (SessionStore.MAX_SESSIONS + 2));
     }
+
+    @Test
+    @DisplayName("多会话并行：多个受保护会话同时保留，解除保护后可被淘汰")
+    void multipleProtectedSessions(@TempDir Path tempDir) {
+        SessionStore store = new SessionStore(tempDir);
+        store.createSession("open-a", "A");
+        store.createSession("open-b", "B");
+        store.protect("open-a");
+        store.protect("open-b");
+        for (int i = 0; i < SessionStore.MAX_SESSIONS + 5; i++) {
+            store.createSession("s-" + i, "t" + i);
+        }
+        List<String> ids = store.list().stream().map(SessionStore.Session::id).toList();
+        assertThat(ids).contains("open-a", "open-b");
+        // 解除保护后，它不是最新写入的，再触发淘汰就会被删
+        store.unprotect("open-a");
+        for (int i = 0; i < 3; i++) {
+            store.createSession("later-" + i, "later");
+        }
+        List<String> after = store.list().stream().map(SessionStore.Session::id).toList();
+        assertThat(after).contains("open-b").doesNotContain("open-a");
+    }
+
+    @Test
+    @DisplayName("自动标题定型后不再被轮次标题覆盖，手动重命名优先级最高")
+    void titleLockedSemantics(@TempDir Path tempDir) {
+        SessionStore store = new SessionStore(tempDir);
+        store.createSession("sess", "自由对话 10:00");
+        // 未定型：addTurn 的标题会生效
+        store.addTurn("sess", "GET https://a/1", "GET", "https://a/1", "p", "r");
+        assertThat(store.detail("sess").session().title()).isEqualTo("GET https://a/1");
+        // AI 自动标题：成功后定型
+        store.autoTitleSession("sess", "登录接口加密绕过");
+        assertThat(store.detail("sess").session().title()).isEqualTo("登录接口加密绕过");
+        assertThat(store.detail("sess").session().titleLocked()).isTrue();
+        // 之后的轮次标题不再覆盖
+        store.addTurn("sess", "POST https://a/2", "POST", "https://a/2", "p2", "r2");
+        assertThat(store.detail("sess").session().title()).isEqualTo("登录接口加密绕过");
+        // 已定型后再 autoTitle 无效，手动重命名有效
+        store.autoTitleSession("sess", "不应生效");
+        assertThat(store.detail("sess").session().title()).isEqualTo("登录接口加密绕过");
+        store.renameSession("sess", "  我的会话  ");
+        assertThat(store.detail("sess").session().title()).isEqualTo("我的会话");
+    }
 }

@@ -55,6 +55,8 @@ public class PassiveScanApiClient {
     private String model;
     private String maxTokens = "";
     private String customParameters = "";
+    /** 模型思考强度：""（默认/不发送）/ low / medium / high */
+    private String thinkingEffort = "";
     @Getter
     private ApiProvider apiProvider = ApiProvider.DASHSCOPE;
 
@@ -234,6 +236,7 @@ public class PassiveScanApiClient {
         setApiKey(snapshot.apiKey());
         setModel(snapshot.model());
         setMaxTokens(snapshot.maxTokens());
+        setThinkingEffort(snapshot.thinkingEffort());
         if (snapshot.apiProvider() != null) {
             setApiProvider(snapshot.apiProvider().getDisplayName());
         }
@@ -291,6 +294,14 @@ public class PassiveScanApiClient {
         String normalized = customParameters == null ? "" : customParameters;
         if (!java.util.Objects.equals(this.customParameters, normalized)) {
             this.customParameters = normalized;
+            invalidateAgentScopeRuntime();
+        }
+    }
+
+    public void setThinkingEffort(String thinkingEffort) {
+        String normalized = thinkingEffort == null ? "" : thinkingEffort.trim().toLowerCase();
+        if (!java.util.Objects.equals(this.thinkingEffort, normalized)) {
+            this.thinkingEffort = normalized;
             invalidateAgentScopeRuntime();
         }
     }
@@ -525,7 +536,8 @@ public class PassiveScanApiClient {
                     apiUrl,
                     model,
                     isModelSearchEnabled(),
-                    mergeMaxTokensIntoCustomParameters(customParameters, maxTokens));
+                    mergeMaxTokensIntoCustomParameters(customParameters, maxTokens),
+                    thinkingEffort);
             logInfo("AgentScope Model 已创建: " + AgentScopeModelFactory.describeConfig(
                     apiProvider, apiUrl, model, isModelSearchEnabled()));
 
@@ -710,6 +722,7 @@ public class PassiveScanApiClient {
             ? settings.getModel() : defaultModel;
         this.maxTokens = settings.getMaxTokens();
         this.customParameters = settings.getCustomParameters();
+        this.thinkingEffort = settings.getThinkingEffort();
         this.apiProvider = ApiProvider.fromDisplayName(settings.getApiProvider());
         this.enableSearch = settings.isEnableSearch();
         this.searchMode = settings.getSearchMode();

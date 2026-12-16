@@ -105,6 +105,16 @@ class OrganizerLoopContextTest {
         }
 
         @Override
+        public void setOrganizerHandoffFile(java.nio.file.Path handoff) {
+            tool.setHandoffFile(handoff);
+        }
+
+        @Override
+        public void setOrganizerScope(java.util.List<String> roots) {
+            // 测试用的假客户端没有真实 GraphTool，忽略作用域
+        }
+
+        @Override
         public void startNewSession() {
             resets.incrementAndGet();
         }

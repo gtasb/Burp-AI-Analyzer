@@ -152,12 +152,15 @@ Settings (`PluginSettings.organizerAutoContinue` default true, `organizerMaxRoun
 unlimited) live in 配置 → 功能开关; `SettingsPanel` mirrors API config to sidebar + organizer via
 `syncApiConfigToSidebar()`/`applyConfigTo()` and warms all three runtimes.
 
-- **Active mode UI** (`ui/active/ActiveAnalysisPanel` + `ui/active/ChatTimeline`): session-style
-  timeline with message cards (user / active analysis / organizer / report), inline tool rows and a
-  throttled thinking line; header shows target, phase, round, auto-continue and history; composer at
-  the bottom. During a run, Enter (or the 插话 button) calls `AgentApiClient.interject`, forwarded to
-  `AgentScopeAgentRuntime.interject` → AgentScope `HarnessAgent.interrupt(Msg)`; it does not start a
-  new analysis. `getResultPane()`/`setActiveMode()` remain only for compatibility.
+- **Active mode UI** (`ui/active/ActiveSessionWorkspace` + `ActiveAnalysisPanel` + `ChatTimeline`):
+  session-style timeline with message cards (user / active analysis / organizer / report), inline tool
+  rows and a throttled thinking line; assistant card title is just 「主动分析」（轮次只保留在状态栏
+  「轮次：N」）. Header is ONE row（2026-12-15 用户要求合并，无折叠按钮）: target（「自由对话」占位）+
+  targetDetail + Loop 模式勾选 + 计划模式下拉 + 阶段/轮次/token + 停止按钮；composer at the bottom. Left side is
+  the collapsible multi-session sidebar (see "Session switcher & 多会话并行"). During a run, Enter (or
+  the 插话 button) calls `AgentApiClient.interject`, forwarded to `AgentScopeAgentRuntime.interject` →
+  AgentScope `HarnessAgent.interrupt(Msg)`; it does not start a new analysis.
+  `getResultPane()`/`setActiveMode()` remain only for compatibility.
 
 **Interjection semantics (probed against AgentScope 2.0.4, 2026-11; covered by `AgentInterjectTest`)**:
 `interrupt(Msg)` without a slot key lands on `(__anon__, defaultSessionId)` and is silently dropped —
@@ -203,6 +206,21 @@ calls and decisions. **Missing-instruction fallback (2026-12-11)**: models somet
 tool description also mark instruction as mandatory when continuing), and logs one structured
 `决策 canContinue=…` line per decision so the next occurrence is diagnosable from `plugin-*.log`.
 
+**Loop hardening (2026-12-15, 四路对抗审查修复)**：
+- `pending` 交接改为 `PendingRun(run, gen)` 记录入队时的 `generation`，`resetLoop()` 清空 pending；
+  旧轮即使从 worker 里被取出也会因代数过期被丢弃，不会误续跑到新循环。
+- 整理轮的作用域白名单与交接文件改为挂在 `AgentApiClient` 上（`setOrganizerScope` /
+  `setOrganizerHandoffFile`）：runtime 因设置变更重建时，新建的 `GraphTool`/`OrganizerTool` 自动恢复
+  （旧实现只打到已 shutdown 的旧实例上，白名单和 handoff 静默失效）。
+- `AgentApiClient` 记录 `streamInvalidated`：流式轮进行中 `invalidateAgentScopeRuntime()`（配置保存扇出）
+  掐断 runtime 时，该轮按未完成处理（不生成 `CompletedRun`、不触发整理），不再把半截产出当正常收尾。
+- `ActiveSessionWorkspace` 投递整理 sink 前在整理线程取 `currentRoundRun()` 随 runnable 带过线程边界
+  （`panel.noteOrganizerRun`）：EDT 上 ThreadLocal 为 null 导致过期轮过滤/`lastOrganizerTag` 失效。
+- 整理事件投递前再次校验 `isLive(gen) && isCurrent(run)`；`isRunning()`/`awaitIdle()` 计入 pending 交接。
+- Loop 关闭时仍把完成轮交给整理（入图 + 报告），是否续跑由 coordinator 看 `autoContinueEnabled`；
+  停止/清空复位阶段文案与整理状态；某面板改 Loop 勾选会同步其它打开的会话面板；`open` map 同步包装。
+- `AgentScopeAgentRuntime.interject` 在 `interrupt` 抛异常时回滚刚入队的文本。
+
 **Loop handoff & organizer context (2026-11-28)**:
 - The handoff used to be only the active agent's final text truncated to 20k — every tool call, request,
   response and failed attempt was lost. `AgentApiClient` (ACTIVE) now records a `RunTranscript` from the
@@ -229,8 +247,8 @@ would otherwise kill the other agents' MCP connections. `AIExtension` unload cal
 ## Config distribution (snapshot pattern)
 
 `core/AgentConnectionConfig` is an immutable record of everything the UI distributes to agent
-clients. `AgentApiClient.applySnapshot` and `PassiveScanApiClient.applySnapshot` consume it
-through the existing diff-aware setters. All fan-out paths (`SettingsPanel.syncApiConfigToSidebar`,
+clients（含 `thinkingEffort`）. `AgentApiClient.applySnapshot` and `PassiveScanApiClient.applySnapshot`
+consume it through the existing diff-aware setters. All fan-out paths (`SettingsPanel.syncApiConfigToSidebar`,
 `syncApiConfigToPassiveScan`, `AIAnalyzerTab.syncApiConfigToPassiveScan`) build the snapshot once
 from `apiClient.getConfig()` and call `applySnapshot` — **never hand-copy setter lists again**;
 the pre-refactor code had 4 hand-copied blocks / 71 setter calls and the audit found two drift
@@ -298,19 +316,62 @@ root vs root_id、camelCase vs snake_case）导致整轮重来——浪费 token
   `execute_shell_command` 是 core 里另一个未注册的类，日志/文档别再混用。
 - 文件工具真实名字：`read_file` / `write_file` / `edit_file` / `grep_files` / `glob_files` / `list_files`。
 
-## Session switcher (会话下拉)
+## Session switcher & 多会话并行 (2026-12-14 重构)
 
 `core/SessionStore`（`<workplace>/analysis-runs/sessions.json`，最多 30 会话/会话内 200 轮）
-按 session 划分主动分析对话。`AgentApiClient.switchSession(id)` 只换 `currentSessionId`
-不销毁运行时——AgentScope 按 sessionId 保存会话状态，切回即续聊（上下文保留、互不
-泄漏，`SessionSwitchContextTest` 验证来回切换语义）。旧 `analysis-runs.json` 在首次
-加载时按「相邻 run 间隔 <60min 归同会话」迁移成 sessions.json，原文件改名 .bak。
-`ActiveAnalysisPanel` 的下拉（替换原 run 历史下拉）可切换/删除会话，「＋ 会话」新开；
-「＋ 会话」只换 id（旧实现会 resetSession 整目录删除 `.agents/active`，所有会话转录随之丢失——已修）；
-删除会话时 `deleteSessionState(sid)` 按 (user.name, sid) 删除状态。开跑前 `ensureTrackedSession`
-登记当前 id（旧实现跑完才换新 id，导致第 2 轮看不到第 1 轮）。清理「Agent 记忆」用
-`purgeAgentMemory()`（取消流 + resetSession + 丢弃运行时 + 新 id）。`AnalysisRunStore` 只作为
-迁移读取的类型保留。
+按 session 划分主动分析对话；`protect(sid)` 现为**受保护 id 集合**（打开/运行中的会话都不被
+trim 淘汰），`unprotect(sid)` 在会话关闭/客户端解绑时解除。`AgentApiClient.switchSession(id)`
+只换 `currentSessionId` 不销毁运行时——AgentScope 按 sessionId 保存会话状态，切回即续聊。
+旧 `analysis-runs.json` 在首次加载时按「相邻 run 间隔 <60min 归同会话」迁移成 sessions.json。
+
+**多会话工作区**（`ui/active/ActiveSessionWorkspace`，用户 2026-12-14 要求，Claude Code desktop
+风格）：`AIAnalyzerTab` 的主动卡片里放工作区 = 左侧可折叠会话栏 + 右侧 `CardLayout`，每个打开的
+会话拥有独立的 `ActiveAnalysisPanel`、ACTIVE `AgentApiClient`、ORGANIZER `AgentApiClient` 和
+`OrganizerCoordinator`，因此**多个会话可以并行运行**（后台会话的 Loop/整理继续跑），切换只是切换
+查看对象。会话列表来自 `SessionStore`；未打开的会话点开时按 sid `bindProjectAt(ctx, sid)` 新建
+客户端（AgentScope 状态按 sid 保存，上下文可续）；「新会话」用 `bindProjectKeepingSession` 保留
+构造时新生成的 sid。同时打开的会话上限 8 个，超出的空闲会话被关闭（记录保留，可再点开）。
+绑定不读取项目状态里的「上次会话」的变体：`bindProjectAt(ctx, sid)`（固定 sid）与
+`bindProjectKeepingSession(ctx)`（保留客户端自身 sid）；旧的 `bindProject(ctx)` 语义不变。
+`AgentApiClient` 的 `apiClient`/`organizerClient` 字段现在只是**配置载体**（SettingsPanel 扇出
+目标），实际分析由各会话客户端执行；`getActiveApiClient()` 返回选中会话的客户端。
+配置扇出：`SettingsPanel.syncApiConfigToSidebar()` 通过 `SettingsHost.extraAgentClients()`
+把快照应用给所有打开会话的客户端；每次运行前 `ActiveSessionWorkspace.Host.applyConfigToSession`
+会把 UI 当前配置推给该会话的两个客户端。预热 `scheduleWarmup()` 也遍历 `extraAgentClients()`。
+「清理 Agent 记忆」对全部会话客户端 `purgeAgentMemory()`，随后 `reloadSessionsAfterPurge()`
+重建工作区（界面轮次保留）。旧下拉/新会话/删除按钮已从 `ActiveAnalysisPanel` 头部移除
+（`sessionCombo` 仅作为不可见的数据模型保留，供既有恢复逻辑与测试使用）。
+删除会话：先停止运行时，删 `SessionStore` 记录，再后台 `deleteSessionState(sid)` 并关闭客户端。
+
+**会话标题（2026-12-14，用户要求可自定义 + AI 自动生成）**：`SessionStore.Session` 新增
+`titleLocked`（旧 sessions.json 缺字段按 false 读）；`renameSession(sid,title)` 手动重命名并定型，
+`autoTitleSession(sid,title)` 仅在未定型时生效、成功后同样定型；`addTurn`/`touchSession` 只在未定型时
+用请求派生的标题覆盖（此前每轮都会覆盖，手动标题必然被冲掉）。UI 双击会话行或右键菜单「重命名…」
+弹输入框。首轮完成回调里 `ActiveSessionWorkspace.maybeAutoTitle` 在后台线程用
+`core/SessionTitleGenerator`（直接走 `AgentScopeModelFactory` 模型的一次无工具 chat 调用，不构建
+HarnessAgent/MCP）生成 6-16 字标题，失败静默、下轮重试。会话侧栏用 JPanel 双行渲染器
+（不用 JLabel HTML——Burp 的 LAF 实测把 HTML 源码当纯文本显示）。
+
+## 模型思考强度 (thinking effort, 2026-12-14)
+
+配置 → 基础配置的「思考强度」下拉：默认（不发送）/ 低 / 中 / 高；模型元数据声明了档位时下拉自动扩展
+（2026-12-15：`ModelListFetcher.EFFORT_LEVELS = none/minimal/low/medium/high/extra/xhigh/max`，
+解析出的 efforts 按此顺序；`SettingsPanel.refreshThinkingEffortOptions` 按条目重建下拉、保留已选值，
+无元数据回退静态 低/中/高）。链路：
+`PluginSettings.thinkingEffort` → `SettingsPanel`(saveSettings/applySettings/updateApiClientConfigForAnalysis)
+→ `AgentConfig.thinkingEffort` → `AgentConnectionConfig`（快照组件）→ `AgentApiClient`/
+`PassiveScanApiClient.applySnapshot` → `AgentScopeModelFactory.create(..., thinkingEffort)`。
+映射：OpenAI 兼容/OpenCode/DeepSeek → 顶层 `reasoning_effort=<档位原样>`（默认不发；OpenCode Go 网关
+是 OpenAI chat 兼容，DeepSeek 系最高档是 `max`，部分模型对 effort + reasoning_content 回显组合敏感会 400）；
+DashScope → `enableThinking(true)` + `thinking_budget`（minimal/low=1024, medium=4096,
+high/extra/xhigh/max=8192；none 不发；只设 budget 不开开关会抛 IllegalStateException，两者必须成对）；
+Anthropic 暂不支持（2.0.5 丢 thinking 签名，回放会 400，仅记录日志）。自定义参数 JSON 里的
+`reasoning_effort`/`thinking_budget` 后应用、优先级更高。
+「获取模型」现在用 `ModelListFetcher.fetchModelsDetailed` 尽力解析各家元数据
+（supported_parameters / capabilities / reasoning_effort(s) 等），在「思考强度」旁提示；多数
+官方 `/models` 没有该元数据，此时提示未知、下拉仍可手选。基础配置表单限宽 700px 左对齐
+（GridBag 第 1 列 weightx=1.0 会把输入框拉伸到整窗宽）。
+
 
 ## Projects (按项目管理，2026-11-26)
 
@@ -326,7 +387,9 @@ root vs root_id、camelCase vs snake_case）导致整轮重来——浪费 token
 - 非默认项目的 AgentScope 状态目录是 `<项目>/.agent-state/<agentName>`（`Builder.stateStoreDir`）；
   默认项目保持 `~/.agentscope/state`，旧会话可续聊。**不要放进 `.agents/<role>`**（purge 会整目录删除）。
 - `AgentApiClient.bindProject(ctx)`：取消在途流、丢弃运行时、恢复该项目该角色上次的 sid、换订阅、
-  bump `projectEpoch`；SIDEBAR 还清共享聊天历史。系统提示词附加项目块（名称/说明/目标范围，范围外禁止
+  bump `projectEpoch`；SIDEBAR 还清共享聊天历史。多会话用 `bindProjectAt(ctx, sid)`（固定会话）与
+  `bindProjectKeepingSession(ctx)`（保留新生成的 sid），二者同样会 unprotect 旧会话并保护新 sid。
+  系统提示词附加项目块（名称/说明/目标范围，范围外禁止
   主动发请求）。被动侧 `PassiveScanApiClient` 每个项目一个 `ReActAgentRuntime`。
 - 被动扫描：`ScanResult`/会话批次在入队时捕获项目；去重键、seenEndpoints、批次 key 都带项目 id；
   项目设了目标范围时范围外流量不入图也不扫描；结果表只显示当前项目，「清空」只清当前项目。

@@ -49,8 +49,8 @@ public final class SessionStore {
     private volatile List<Session> snapshot = List.of();
     private volatile boolean loaded;
     private volatile boolean closed;
-    /** trim 时不会被删除的会话（当前会话） */
-    private volatile String protectedSessionId;
+    /** trim 时不会被删除的会话（打开/运行中的会话；多会话并行时可能不止一个） */
+    private final java.util.Set<String> protectedSessionIds = new java.util.LinkedHashSet<>();
 
     public SessionStore(Path baseDir) {
         this.baseDir = baseDir == null ? null : baseDir.toAbsolutePath().normalize();
@@ -60,8 +60,18 @@ public final class SessionStore {
     public record Turn(long time, String method, String url, String prompt, String result) {
     }
 
-    /** 一个会话：稳定 id（= AgentApiClient 的 sessionId）+ 标题 + 轮次列表。 */
-    public record Session(String id, String title, String createdTime, String lastTime, int turnCount) {
+    /**
+     * 一个会话：稳定 id（= AgentApiClient 的 sessionId）+ 标题 + 轮次列表。
+     *
+     * <p>titleLocked 表示标题已定型（用户重命名或 AI 自动生成过），后续轮次不再用
+     * 请求 URL 之类的自动标题覆盖。旧 sessions.json 没有该字段时按 false 读入。
+     */
+    public record Session(String id, String title, String createdTime, String lastTime, int turnCount,
+                          boolean titleLocked) {
+        public Session(String id, String title, String createdTime, String lastTime, int turnCount) {
+            this(id, title, createdTime, lastTime, turnCount, false);
+        }
+
         @Override
         public String toString() {
             return title + "（" + turnCount + " 轮 · " + lastTime + "）";
@@ -76,9 +86,20 @@ public final class SessionStore {
         return baseDir;
     }
 
-    /** trim 时保护该会话（通常是当前会话）。 */
+    /** trim 时保护该会话（通常是当前/打开中的会话）。 */
     public void protect(String sessionId) {
-        this.protectedSessionId = sessionId;
+        if (sessionId == null) return;
+        synchronized (lock) {
+            protectedSessionIds.add(sessionId);
+        }
+    }
+
+    /** 会话关闭后解除保护（记录仍保留，可被正常淘汰）。 */
+    public void unprotect(String sessionId) {
+        if (sessionId == null) return;
+        synchronized (lock) {
+            protectedSessionIds.remove(sessionId);
+        }
     }
 
     /** 之后的写入全部丢弃，绝不重建文件。 */
@@ -109,14 +130,48 @@ public final class SessionStore {
         }
     }
 
-    /** 会话结束/标题变化时更新元数据（不存在则忽略）。 */
+    /** 会话结束/标题变化时更新元数据（不存在则忽略）。标题已定型则不覆盖。 */
     public Session touchSession(String sessionId, String title) {
         synchronized (lock) {
             ensureLoadedLocked();
             SessionWithTurns swt = findLocked(sessionId);
             if (swt == null || closed) return swt == null ? null : swt.session;
-            String newTitle = title == null || title.isBlank() ? swt.session.title() : truncate(title, 40);
-            swt.session = new Session(swt.session.id(), newTitle, swt.session.createdTime(), now(), swt.turns.size());
+            String newTitle = swt.session.titleLocked() || title == null || title.isBlank()
+                    ? swt.session.title() : truncate(title, 40);
+            swt.session = new Session(swt.session.id(), newTitle, swt.session.createdTime(), now(),
+                    swt.turns.size(), swt.session.titleLocked());
+            snapshot = snapshotLocked();
+            save();
+            return swt.session;
+        }
+    }
+
+    /** 用户手动重命名：立即定型，之后的自动标题不再覆盖。 */
+    public Session renameSession(String sessionId, String title) {
+        if (sessionId == null || title == null || title.isBlank()) return null;
+        synchronized (lock) {
+            ensureLoadedLocked();
+            SessionWithTurns swt = findLocked(sessionId);
+            if (swt == null || closed) return swt == null ? null : swt.session;
+            swt.session = new Session(swt.session.id(), truncate(title.trim(), 40),
+                    swt.session.createdTime(), now(), swt.turns.size(), true);
+            snapshot = snapshotLocked();
+            save();
+            return swt.session;
+        }
+    }
+
+    /** AI 自动标题：仅当标题尚未定型时生效；成功后同样定型。 */
+    public Session autoTitleSession(String sessionId, String title) {
+        if (sessionId == null || title == null || title.isBlank()) return null;
+        synchronized (lock) {
+            ensureLoadedLocked();
+            SessionWithTurns swt = findLocked(sessionId);
+            if (swt == null || closed || swt.session.titleLocked()) {
+                return swt == null ? null : swt.session;
+            }
+            swt.session = new Session(swt.session.id(), truncate(title.trim(), 40),
+                    swt.session.createdTime(), now(), swt.turns.size(), true);
             snapshot = snapshotLocked();
             save();
             return swt.session;
@@ -135,17 +190,17 @@ public final class SessionStore {
             if (target == null) {
                 target = new SessionWithTurns(new Session(sessionId,
                         truncate(title == null || title.isBlank() ? "新会话" : title, 40),
-                        now(), now(), 0), new ArrayList<>());
+                        now(), now(), 0, false), new ArrayList<>());
                 data.add(target);
             }
             target.turns.add(turn);
             while (target.turns.size() > MAX_TURNS_PER_SESSION) {
                 target.turns.remove(0);
             }
-            String newTitle = title == null || title.isBlank()
+            String newTitle = target.session.titleLocked() || title == null || title.isBlank()
                     ? target.session.title() : truncate(title, 40);
             target.session = new Session(target.session.id(), newTitle,
-                    target.session.createdTime(), now(), target.turns.size());
+                    target.session.createdTime(), now(), target.turns.size(), target.session.titleLocked());
             trimLocked(sessionId);
             List<Session> latest = snapshotLocked();
             snapshot = latest;
@@ -168,6 +223,7 @@ public final class SessionStore {
         synchronized (lock) {
             ensureLoadedLocked();
             if (closed) return;
+            protectedSessionIds.remove(sessionId);
             if (data.removeIf(swt -> swt.session.id().equals(sessionId))) {
                 snapshot = snapshotLocked();
                 save();
@@ -221,10 +277,10 @@ public final class SessionStore {
 
     /** 超出上限时按 lastTime 删最旧的；不删受保护会话与刚写入的会话。 */
     private void trimLocked(String justTouched) {
-        String keep = protectedSessionId;
         while (data.size() > MAX_SESSIONS) {
             SessionWithTurns victim = data.stream()
-                    .filter(s -> !s.session.id().equals(keep) && !s.session.id().equals(justTouched))
+                    .filter(s -> !protectedSessionIds.contains(s.session.id())
+                            && !s.session.id().equals(justTouched))
                     .min(Comparator.comparing((SessionWithTurns s) -> nullToEmpty(s.session.lastTime())))
                     .orElse(null);
             if (victim == null) break;
