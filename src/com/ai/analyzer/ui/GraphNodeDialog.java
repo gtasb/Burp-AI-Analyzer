@@ -103,7 +103,7 @@ public class GraphNodeDialog extends JDialog {
 
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 8));
         JButton ok = okButton;
-        UIStyles.stylePrimary(ok);
+        UIStyles.styleSecondary(ok);
         ok.addActionListener(e -> createNode());
         JButton cancel = cancelButton;
         UIStyles.styleSecondary(cancel);

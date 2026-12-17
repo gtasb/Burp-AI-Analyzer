@@ -91,6 +91,11 @@ public class GraphViewerPanel extends JPanel {
             statusLabel.setText("已重新布局");
         });
 
+        JButton deleteGraphButton = new JButton("删除当前图谱");
+        UIStyles.styleSecondary(deleteGraphButton);
+        deleteGraphButton.setToolTipText("删除当前选中站点的全部图谱数据（节点、边、笔记与证据），不可恢复");
+        deleteGraphButton.addActionListener(e -> confirmAndDeleteCurrentGraph());
+
         rootCombo.setPreferredSize(new Dimension(360, rootCombo.getPreferredSize().height));
         rootCombo.addActionListener(e -> {
             if (updatingRoots) return;
@@ -111,6 +116,7 @@ public class GraphViewerPanel extends JPanel {
         toolbar.add(exportButton);
         toolbar.add(addNodeButton);
         toolbar.add(relayoutButton);
+        toolbar.add(deleteGraphButton);
         toolbar.add(statusLabel);
 
         canvas.onNodeSelected = node -> {
@@ -225,6 +231,49 @@ public class GraphViewerPanel extends JPanel {
                 statusLabel.setText("节点已写入原项目「" + data.projectName() + "」: " + created.name());
             }
         }
+    }
+
+    /** 删除当前选中站点的整张图谱（节点/边/笔记/证据/root），二次确认后异步执行。 */
+    private void confirmAndDeleteCurrentGraph() {
+        GraphData data = canvas.data;
+        if (data == null || data.rootId() == null || data.rootId().isBlank()) {
+            statusLabel.setText("请先选择一个站点");
+            return;
+        }
+        final String rootId = data.rootId();
+        final GraphStore store = data.store();
+        int choice = JOptionPane.showConfirmDialog(this,
+                "确定删除当前图谱吗？\n\n站点: " + rootId
+                        + "\n\n将删除该站点的全部节点、边、笔记与证据，该操作不可恢复。",
+                "删除当前图谱", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) return;
+        final ProjectContext ctx = shown;
+        if (ctx == null || disposed) return;
+        statusLabel.setText("正在删除当前图谱…");
+        new SwingWorker<Integer, Void>() {
+            @Override
+            protected Integer doInBackground() {
+                return store.deleteRoot(rootId);
+            }
+
+            @Override
+            protected void done() {
+                if (disposed) return;
+                int deleted;
+                try {
+                    deleted = get();
+                } catch (Exception ex) {
+                    if (ctx == shown) statusLabel.setText("删除失败: " + rootMessage(ex));
+                    return;
+                }
+                if (ctx != shown) return; // 删除期间已切项目：旧库已删，不动新项目界面
+                ++loadGeneration;
+                sidebar.setData(null);
+                canvas.showEmpty("图谱已删除（节点 " + deleted + "）\n可重新分析/扫描生成");
+                statusLabel.setText("已删除当前图谱: " + rootId + "（节点 " + deleted + "）");
+                refreshRoots();
+            }
+        }.execute();
     }
 
     private void refreshRoots() {

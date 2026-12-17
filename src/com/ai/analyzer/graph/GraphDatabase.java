@@ -646,6 +646,48 @@ public class GraphDatabase implements AutoCloseable {
         }
     }
 
+    /**
+     * 删除某个 root 的全部图谱数据：证据、边、节点与 root 行，返回删除的节点数。
+     *
+     * <p>用子查询同时清掉跨 root 脏边/脏证据（历史坏 id 可能让端点挂到别的 root）；
+     * 事务由调用方（{@link GraphStore#write}）或本方法外层统一提供。
+     */
+    public synchronized int deleteRoot(String rootId) {
+        if (rootId == null || rootId.isBlank()) return 0;
+        String nodeSub = "SELECT id FROM graph_nodes WHERE root_id=?";
+        try {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM graph_evidence WHERE root_id=? OR node_id IN (" + nodeSub + ")")) {
+                ps.setString(1, rootId);
+                ps.setString(2, rootId);
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM graph_edges WHERE root_id=? OR source_node_id IN (" + nodeSub
+                            + ") OR target_node_id IN (" + nodeSub + ")")) {
+                ps.setString(1, rootId);
+                ps.setString(2, rootId);
+                ps.setString(3, rootId);
+                ps.executeUpdate();
+            }
+            int nodes;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM graph_nodes WHERE root_id=?")) {
+                ps.setString(1, rootId);
+                nodes = ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM graph_roots WHERE id=? OR origin=?")) {
+                ps.setString(1, rootId);
+                ps.setString(2, rootId);
+                ps.executeUpdate();
+            }
+            return nodes;
+        } catch (SQLException e) {
+            throw failure("deleteRoot failed: " + e.getMessage(), e);
+        }
+    }
+
     /** 一次笔记写入的结果。duplicate=true 表示同目标下已有等价正文，未新建。 */
     public record NoteInsert(Node node, int version, boolean duplicate) {
     }

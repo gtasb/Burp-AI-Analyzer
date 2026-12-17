@@ -1204,6 +1204,22 @@ public final class GraphStore {
     }
 
     /**
+     * 删除当前站点（root）的整张图谱：节点、边、笔记、证据与 root 行全部移除，
+     * 返回删除的节点数（未建档/空 root 返回 0）。其它站点不受影响。
+     */
+    public int deleteRoot(String root) {
+        if (root == null || root.isBlank()) return 0;
+        return write(d -> {
+            String rootId = canonicalRoot(d, root);
+            if (rootId == null) {
+                String r = root.trim();
+                rootId = d.rootExists(r) ? r : null;
+            }
+            return rootId == null ? 0 : d.deleteRoot(rootId);
+        });
+    }
+
+    /**
      * 记录 Agent 对某个节点「是否值得继续」的判断。
      * priority: high / normal / low / none；low/none 表示已确认的死路。
      */
