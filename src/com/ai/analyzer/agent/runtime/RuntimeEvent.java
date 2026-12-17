@@ -150,6 +150,16 @@ public final class RuntimeEvent {
         return builder(RuntimeEventType.RESUMED).build();
     }
 
+    /** 创建一个 {@link RuntimeEventType#MODEL_START} 事件（一次模型调用开始，可据此打回滚检查点） */
+    public static RuntimeEvent modelStart() {
+        return builder(RuntimeEventType.MODEL_START).build();
+    }
+
+    /** 创建一个 {@link RuntimeEventType#RETRYING} 事件（流式调用可恢复错误，将回滚当前尝试并自动重试） */
+    public static RuntimeEvent retrying(String message) {
+        return builder(RuntimeEventType.RETRYING).text(message).build();
+    }
+
     /** 创建一个 {@link RuntimeEventType#ERROR} 事件 */
     public static RuntimeEvent error(Throwable error) {
         return builder(RuntimeEventType.ERROR).error(error).build();

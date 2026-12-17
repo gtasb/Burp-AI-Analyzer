@@ -73,6 +73,11 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
     /** maxIters 合法下界；ReActAgent 要求 &gt; 0，传 0 会抛 IllegalArgumentException */
     public static final int MIN_MAX_ITERS = 1;
 
+    /** 流式中途失败（已输出部分内容）的自动重试次数上限与退避参数。 */
+    public static final int DEFAULT_STREAM_MAX_RETRIES = 4;
+    public static final long DEFAULT_STREAM_RETRY_BASE_BACKOFF_MS = 2_000L;
+    public static final long DEFAULT_STREAM_RETRY_MAX_BACKOFF_MS = 30_000L;
+
     private final Mode mode;
     private final Model model;
     private final String systemPrompt;
@@ -97,6 +102,9 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
     private final String compactionSummaryPrompt;
     /** 显式的 AgentScope 状态库目录（非默认项目）；null = Harness 默认（~/.agentscope/state 或 agentscope.state.home） */
     private final Path stateStoreDir;
+    private final int streamMaxRetries;
+    private final long streamRetryBaseBackoffMs;
+    private final long streamRetryMaxBackoffMs;
 
     private volatile HarnessAgent harnessAgent;
     /** shutdown 后为 true：不再构建 agent、不再接受 chat（防止被复活成僵尸 agent） */
@@ -117,6 +125,10 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
         final CompletableFuture<String> future = new CompletableFuture<>();
         final reactor.core.publisher.Sinks.One<Boolean> cancelSignal = reactor.core.publisher.Sinks.one();
         volatile boolean cancelled;
+        /** 当前这次模型调用是否已经流出过可见内容（决定中途错误能否走运行时重试兜底） */
+        volatile boolean attemptHadOutput;
+        /** 上次失败后是否已有进展（模型调用/工具执行成功），用于重置连续失败计数 */
+        volatile boolean progressSinceRetry;
 
         void cancel() {
             cancelled = true;
@@ -173,6 +185,9 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
         this.disableMemoryHooks = builder.disableMemoryHooks;
         this.compactionSummaryPrompt = builder.compactionSummaryPrompt;
         this.stateStoreDir = builder.stateStoreDir;
+        this.streamMaxRetries = builder.streamMaxRetries;
+        this.streamRetryBaseBackoffMs = builder.streamRetryBaseBackoffMs;
+        this.streamRetryMaxBackoffMs = builder.streamRetryMaxBackoffMs;
     }
 
     /**
@@ -306,20 +321,76 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
             // 插话（interject）复用同一循环：本轮 INTERRUPTED 收尾后，把队列里的
             // 人类消息作为下一轮输入送入（AgentScope 不会替我们持久化它）。
             List<Msg> currentMessages = asMessages;
+            int consecutiveFailures = 0;
+            boolean finalFailureReported = false;
             while (!run.isCancelled()) {
                 List<io.agentscope.core.message.ToolUseBlock> pendingConfirm = new java.util.ArrayList<>();
                 interjectConsumed = false;
+                run.progressSinceRetry = false;
                 reactor.core.publisher.Flux<AgentEvent> stream =
                         buildEventStream(currentMessages, ctx, listener, run, pendingConfirm);
                 // blockLast(Duration) 内部直接调 timeout.toNanos()，传 null 会 NPE；
                 // 不限时时必须用无参重载（仍可经订阅取消打断）。
-                if (timeout() != null) {
-                    stream.blockLast(timeout());
-                } else {
-                    stream.blockLast();
+                Throwable streamError = null;
+                try {
+                    if (timeout() != null) {
+                        stream.blockLast(timeout());
+                    } else {
+                        stream.blockLast();
+                    }
+                } catch (Throwable t) {
+                    streamError = t;
                 }
 
                 if (run.isCancelled()) {
+                    break;
+                }
+
+                if (streamError != null) {
+                    if (run.progressSinceRetry) {
+                        consecutiveFailures = 0;
+                    }
+                    // AgentScope 的模型级重试（ModelUtils.applyTimeoutAndRetry）只在
+                    // 首个可见内容之前生效；已经吐出过 thinking/text/tool_call 增量后的
+                    // 中途断流（SSE 读超时、连接重置等）会被直接放弃，必须由这里兜底：
+                    // 回滚本次未完成的模型调用输出，复用已持久化会话状态自动重试。
+                    boolean canRetry = streamMaxRetries > 0
+                            && consecutiveFailures < streamMaxRetries
+                            && run.attemptHadOutput
+                            && !finalFailureReported
+                            && StreamRetryPolicy.isRetryable(streamError);
+                    if (canRetry) {
+                        consecutiveFailures++;
+                        long backoff = StreamRetryPolicy.backoffMs(consecutiveFailures,
+                                streamRetryBaseBackoffMs, streamRetryMaxBackoffMs);
+                        String reason = StreamRetryPolicy.describe(streamError);
+                        String notice = "第 " + consecutiveFailures + "/" + streamMaxRetries
+                                + " 次自动重试：" + reason;
+                        AppLogBuffer.info("AgentScopeAgentRuntime",
+                                "流式请求中断，将回滚本次未完成输出并自动重试（等待 " + backoff + "ms）: " + notice);
+                        DebugContext.log("AgentScopeAgentRuntime", "stream_retry",
+                                Map.of("attempt", String.valueOf(consecutiveFailures),
+                                        "max", String.valueOf(streamMaxRetries),
+                                        "backoffMs", String.valueOf(backoff),
+                                        "error", reason));
+                        listener.onEvent(RuntimeEvent.retrying(notice));
+                        // 失败尝试里未配对的流式缓冲不能泄漏进下一次尝试
+                        toolCallArgBuffers.clear();
+                        pendingToolArgs.clear();
+                        toolResultBuffers.clear();
+                        sleepCancellable(run, backoff);
+                        if (run.isCancelled()) {
+                            break;
+                        }
+                        // 复用 AgentScope 已持久化的会话状态继续：空消息列表不会重复注入输入，
+                        // 之前已完成的工具调用/结果保持不变，失败的模型调用输出未进入会话状态。
+                        currentMessages = List.of();
+                        continue;
+                    }
+                    listener.onEvent(RuntimeEvent.error(streamError));
+                    listener.onError(streamError);
+                    future.completeExceptionally(streamError);
+                    finalFailureReported = true;
                     break;
                 }
 
@@ -369,7 +440,9 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                         .metadata(meta)
                         .build());
             }
-            future.complete(null);
+            if (!finalFailureReported) {
+                future.complete(null);
+            }
         } catch (Exception e) {
             // 用户/设置变更触发的取消不应作为错误上报（重复报错会误导用户）；
             // doOnError 已经上报过的异常也不再重复上报
@@ -611,7 +684,6 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
             RuntimeEventListener listener,
             ChatRun run,
             List<io.agentscope.core.message.ToolUseBlock> pendingConfirm) {
-        CompletableFuture<String> future = run.future;
 
         reactor.core.publisher.Flux<AgentEvent> flux;
         switch (mode) {
@@ -626,6 +698,7 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                 .doOnSubscribe(sub -> currentSubscription.set(sub))
                 .doOnNext(event -> {
                     if (!run.isCancelled()) {
+                        trackAttemptState(event, run);
                         dispatchAgentScopeEvent(event, listener, pendingConfirm);
                     }
                 })
@@ -640,13 +713,47 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
                 })
                 .doOnError(error -> {
                     currentSubscription.set(null);
-                    if (run.isCancelled()) {
-                        return;
-                    }
-                    listener.onEvent(RuntimeEvent.error(error));
-                    listener.onError(error);
-                    future.completeExceptionally(error);
+                    // 错误继续向下游传播给 blockLast，由 chatLockedInner 统一决定
+                    // 自动重试（回滚本次尝试）还是最终失败上报。
                 });
+    }
+
+    /** 记录当前模型调用尝试的状态：是否流出过可见内容、是否已有成功进展。 */
+    private static void trackAttemptState(AgentEvent event, ChatRun run) {
+        if (event instanceof io.agentscope.core.event.ModelCallStartEvent) {
+            run.attemptHadOutput = false;
+        } else if (event instanceof TextBlockDeltaEvent e) {
+            if (e.getDelta() != null && !e.getDelta().isEmpty()) run.attemptHadOutput = true;
+        } else if (event instanceof ThinkingBlockDeltaEvent e) {
+            if (e.getDelta() != null && !e.getDelta().isEmpty()) run.attemptHadOutput = true;
+        } else if (event instanceof io.agentscope.core.event.ToolCallStartEvent
+                || event instanceof io.agentscope.core.event.ToolCallDeltaEvent
+                || event instanceof io.agentscope.core.event.ToolCallEndEvent) {
+            run.attemptHadOutput = true;
+        } else if (event instanceof ToolResultEndEvent) {
+            run.attemptHadOutput = true;
+            run.progressSinceRetry = true;
+        } else if (event instanceof io.agentscope.core.event.ModelCallEndEvent) {
+            run.progressSinceRetry = true;
+        } else if (event instanceof AgentResultEvent) {
+            run.progressSinceRetry = true;
+        }
+    }
+
+    /** 可被取消打断的退避等待（用于流式重试间隔）。 */
+    private static void sleepCancellable(ChatRun run, long millis) {
+        if (millis <= 0) return;
+        long deadline = System.nanoTime() + millis * 1_000_000L;
+        while (!run.isCancelled()) {
+            long remainMs = (deadline - System.nanoTime()) / 1_000_000L;
+            if (remainMs <= 0) return;
+            try {
+                Thread.sleep(Math.min(remainMs, 100L));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     /**
@@ -658,7 +765,11 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
             List<io.agentscope.core.message.ToolUseBlock> pendingConfirm) {
         if (event == null) return;
 
-        if (event instanceof TextBlockDeltaEvent e) {
+        if (event instanceof io.agentscope.core.event.ModelCallStartEvent) {
+            // 每次模型调用开始都通知上层打检查点：若本次调用中途失败并触发 RETRYING，
+            // 消费方只回滚本次调用尚未完成的输出，之前已成功的工具/文本保持不动。
+            listener.onEvent(RuntimeEvent.modelStart());
+        } else if (event instanceof TextBlockDeltaEvent e) {
             String delta = e.getDelta();
             if (delta != null && !delta.isEmpty()) {
                 listener.onEvent(RuntimeEvent.textDelta(delta));
@@ -1101,6 +1212,22 @@ public class AgentScopeAgentRuntime implements AgentRuntime {
         private boolean disableMemoryHooks;
         private String compactionSummaryPrompt;
         private Path stateStoreDir;
+        private int streamMaxRetries = AgentScopeAgentRuntime.DEFAULT_STREAM_MAX_RETRIES;
+        private long streamRetryBaseBackoffMs = AgentScopeAgentRuntime.DEFAULT_STREAM_RETRY_BASE_BACKOFF_MS;
+        private long streamRetryMaxBackoffMs = AgentScopeAgentRuntime.DEFAULT_STREAM_RETRY_MAX_BACKOFF_MS;
+
+        /** 流式中途失败（已输出部分内容）的自动重试次数上限；0 关闭自动重试。 */
+        public Builder streamMaxRetries(int streamMaxRetries) {
+            this.streamMaxRetries = Math.max(0, streamMaxRetries);
+            return this;
+        }
+
+        /** 流式重试退避：baseMs 起步指数翻倍，上限 maxMs（测试可设为 0 立即重试）。 */
+        public Builder streamRetryBackoffMs(long baseMs, long maxMs) {
+            this.streamRetryBaseBackoffMs = Math.max(0, baseMs);
+            this.streamRetryMaxBackoffMs = Math.max(0, maxMs);
+            return this;
+        }
 
         /**
          * AgentScope 会话状态库目录（{@code JsonFileAgentStateStore} 根）。null = Harness 默认位置。

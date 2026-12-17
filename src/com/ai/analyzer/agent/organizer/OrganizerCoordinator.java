@@ -299,11 +299,21 @@ public final class OrganizerCoordinator {
         organizer.setOrganizerHandoffFile(handoff);
         String prompt = buildPrompt(run, handoff);
         StringBuilder organizerText = new StringBuilder();
+        final int[] attemptStart = {0};
         java.util.function.Consumer<String> behavior = msg -> {
             if (msg == null) return;
             String[] parts = msg.split("\\|", -1);
             String type = parts[0];
             switch (type) {
+                case "ATTEMPT_START" -> attemptStart[0] = organizerText.length();
+                case "RETRYING" -> {
+                    if (attemptStart[0] >= 0 && attemptStart[0] <= organizerText.length()) {
+                        organizerText.setLength(attemptStart[0]);
+                    }
+                    attemptStart[0] = organizerText.length();
+                    eventSink.accept("整理模型流式连接中断，自动重试: "
+                            + (parts.length > 1 ? parts[1] : ""));
+                }
                 case "TOOL_START" -> {
                     String startTool = parts.length > 1 ? parts[1] : "";
                     String args = parts.length > 2 ? parts[2] : "";

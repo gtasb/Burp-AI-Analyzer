@@ -1627,6 +1627,9 @@ public class AgentApiClient {
         // 主动 agent：完整轨迹（文本 + 每次工具调用的参数与输出）交给整理 agent，不再只传最后的文字
         final com.ai.analyzer.agent.organizer.RunTranscript transcript =
                 role == AgentRole.ACTIVE ? new com.ai.analyzer.agent.organizer.RunTranscript() : null;
+        // 重试检查点：每次模型调用开始时记录，RETRYING 时回滚到该点（只丢失败调用的半截输出）
+        final int[] attemptCheckpointLen = {0};
+        final com.ai.analyzer.agent.organizer.RunTranscript.Mark[] attemptMark = {null};
 
         streamInvalidated.set(false);
         streamInFlight.set(true);
@@ -1638,6 +1641,22 @@ public class AgentApiClient {
                     public void onEvent(RuntimeEvent event) {
                         if (!isCurrentStream(streamId)) return;
                         switch (event.type()) {
+                            case MODEL_START -> {
+                                attemptCheckpointLen[0] = responseAcc.length();
+                                if (transcript != null) attemptMark[0] = transcript.mark();
+                                // 同步通道：UI 必须在后续 chunk 到达前记录好助手块的检查点
+                                emitModelBehavior("ATTEMPT_START", "");
+                            }
+                            case RETRYING -> {
+                                String info = event.text() == null ? "" : event.text();
+                                int cp = attemptCheckpointLen[0];
+                                if (cp >= 0 && cp <= responseAcc.length()) responseAcc.setLength(cp);
+                                if (transcript != null && attemptMark[0] != null) transcript.rollback(attemptMark[0]);
+                                attemptCheckpointLen[0] = responseAcc.length();
+                                if (transcript != null) attemptMark[0] = transcript.mark();
+                                logInfo("流式请求中断，运行时自动重试: " + info);
+                                emitModelBehavior("RETRYING", info);
+                            }
                             case TEXT_DELTA -> {
                                 String text = event.text();
                                 if (text != null && !text.isEmpty()) {

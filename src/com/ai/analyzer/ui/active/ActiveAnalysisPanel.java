@@ -91,9 +91,28 @@ public class ActiveAnalysisPanel extends JPanel {
     private static final int MAX_THINKING_CHARS = 8_000;
     private static final long THINKING_RENDER_MS = 200;
     private long lastThinkingRenderAt;
+    private int attemptThinkingLen;
 
     private final java.util.function.Consumer<String> modelBehaviorConsumer =
-            behavior -> SwingUtilities.invokeLater(() -> handleModelBehavior(behavior));
+            behavior -> {
+                // ATTEMPT_START / RETRYING 是回滚检查点协议：必须同步在 EDT 上完成，
+                // 保证检查点/回滚发生在下一批流式 chunk 到达之前。
+                if (behavior != null && (behavior.startsWith("ATTEMPT_START")
+                        || behavior.startsWith("RETRYING"))) {
+                    if (SwingUtilities.isEventDispatchThread()) {
+                        handleModelBehavior(behavior);
+                    } else {
+                        try {
+                            SwingUtilities.invokeAndWait(() -> handleModelBehavior(behavior));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        } catch (java.lang.reflect.InvocationTargetException ignored) {
+                        }
+                    }
+                } else {
+                    SwingUtilities.invokeLater(() -> handleModelBehavior(behavior));
+                }
+            };
 
     public ActiveAnalysisPanel(MontoyaApi api) {
         this.api = api;
@@ -1267,6 +1286,21 @@ public class ActiveAnalysisPanel extends JPanel {
         String[] parts = message.split("\\|", -1);
         String type = parts[0];
         switch (type) {
+            case "ATTEMPT_START" -> {
+                // 一次模型调用开始：记录助手块与思考缓冲的回滚检查点
+                currentAssistant.checkpointAttempt();
+                attemptThinkingLen = currentThinking.length();
+            }
+            case "RETRYING" -> {
+                // 流式连接中断：丢弃本次失败尝试的半截输出，展示重试提示；后续 chunk 从干净状态继续
+                String info = parts.length > 1 ? parts[1] : "";
+                currentAssistant.rollbackAttempt();
+                if (currentThinking.length() > attemptThinkingLen) {
+                    currentThinking.setLength(Math.max(0, attemptThinkingLen));
+                }
+                lastThinkingRenderAt = 0;
+                currentAssistant.addRetryNotice("连接中断，正在自动重试：" + info);
+            }
             case "THINKING" -> {
                 String detail = parts.length > 1 ? parts[1] : "";
                 if (detail == null || detail.isEmpty()) return;

@@ -484,6 +484,19 @@ Covered by `OpenCodeHeaderTransportTest`.
 - **Model HTTP retries**: `AgentScopeModelFactory.MODEL_RETRY` overrides AgentScope's 3-attempt
   default with 10 attempts, 3s initial backoff → 60s max (multiplier 2.0), reusing
   `ExecutionConfig.MODEL_DEFAULTS.getRetryOn()` so 4xx errors are not retried endlessly.
+- **流式中途错误兜底（2026-12-16）**：AgentScope 的 `ModelUtils.applyTimeoutAndRetry` 只在首个可见内容之前重试
+  （`hasVisibleContent` 后跳过，日志 "Skipping retry ... visible content was already emitted"）。
+  SSE 读超时（OkHttp 默认 readTimeout=5min）常发生在 thinking/text/tool_call 已流出之后，曾导致整轮直接停掉。
+  `AgentScopeAgentRuntime` / `ReActAgentRuntime` 现增加运行时级自动重试：仅当本次模型调用已流出可见内容
+  （`attemptHadOutput`）且 `StreamRetryPolicy.isRetryable`（传输层无状态码/IO/超时、408/425/429/5xx；
+  其余 4xx 与编程错误不重试）时，发出 `RuntimeEvent.retrying`、清空流式缓冲、指数退避（默认 4 次，
+  2s→30s），再用 `agent.streamEvents(List.of(), ctx)` 空输入复用 AgentScope 已持久化/缓存的会话状态继续
+  （失败调用的半截输出不会进会话状态，已执行工具不重跑；无内容的前置错误交给模型级 10 次重试，不叠加）。
+  每次模型调用开始发出 `RuntimeEventType.MODEL_START`；`AgentApiClient` 据此打检查点（`responseAcc` 长度 +
+  `RunTranscript.mark()`），收到 `RETRYING` 时回滚 `responseAcc`/transcript 并经 `modelBehavior`
+  `ATTEMPT_START`/`RETRYING` 通知 UI（`ActiveAnalysisPanel`/`ChatPanel` 对这两类消息用 `invokeAndWait`
+  同步在 EDT 上执行 `AssistantBlock.checkpointAttempt()/rollbackAttempt()`，只丢失败尝试新增的文本/工具行，
+  保留此前已完成的工具与文本；被动 `PassiveScanApiClient` 与 `OrganizerCoordinator` 回滚各自文本累积器）。
 - **MCP init timeouts** (`AgentScopeMcpManager`): stdio keeps 30s (uvx may download), local HTTP is
   5s, remote HTTP is 8s; per-mode handshakes slower than 1.5s are logged to AppLogBuffer. The old
   30s HTTP timeout made one dead MCP endpoint stall the first analysis.

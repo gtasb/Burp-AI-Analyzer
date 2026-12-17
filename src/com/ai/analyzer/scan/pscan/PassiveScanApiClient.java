@@ -928,6 +928,8 @@ public class PassiveScanApiClient {
         }
 
         StringBuilder resultBuilder = new StringBuilder();
+        // 重试检查点：每次模型调用开始记录结果长度，RETRYING 时回滚失败尝试的半截文本
+        final int[] attemptStart = {0};
         CompletableFuture<String> futureResult = new CompletableFuture<>();
         try {
             logDebug("使用 ReActAgent 发送流式请求（session=" + sessionId + "）");
@@ -944,6 +946,16 @@ public class PassiveScanApiClient {
                         public void onEvent(RuntimeEvent event) {
                             if (cancelFlag != null && cancelFlag.get()) return;
                             switch (event.type()) {
+                                case MODEL_START -> {
+                                    attemptStart[0] = resultBuilder.length();
+                                }
+                                case RETRYING -> {
+                                    if (attemptStart[0] >= 0 && attemptStart[0] <= resultBuilder.length()) {
+                                        resultBuilder.setLength(attemptStart[0]);
+                                    }
+                                    attemptStart[0] = resultBuilder.length();
+                                    logDebug("流式请求中断，运行时自动重试: " + event.text());
+                                }
                                 case TEXT_DELTA -> {
                                     String text = event.text();
                                     if (text != null && !text.isEmpty()) {

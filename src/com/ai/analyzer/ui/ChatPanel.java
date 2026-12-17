@@ -56,12 +56,31 @@ public class ChatPanel extends JPanel {
     private final Runnable sharedHistoryListener;
     /** 模型行为订阅（add/remove 成对使用，避免覆盖其他订阅者） */
     private final java.util.function.Consumer<String> modelBehaviorConsumer =
-            behavior -> SwingUtilities.invokeLater(() -> handleModelBehavior(behavior));
+            behavior -> {
+                // ATTEMPT_START / RETRYING 是回滚检查点协议：同步在 EDT 上执行，保证
+                // 检查点/回滚先于后续流式 chunk 生效。
+                if (behavior != null && (behavior.startsWith("ATTEMPT_START")
+                        || behavior.startsWith("RETRYING"))) {
+                    if (SwingUtilities.isEventDispatchThread()) {
+                        handleModelBehavior(behavior);
+                    } else {
+                        try {
+                            SwingUtilities.invokeAndWait(() -> handleModelBehavior(behavior));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        } catch (java.lang.reflect.InvocationTargetException ignored) {
+                        }
+                    }
+                } else {
+                    SwingUtilities.invokeLater(() -> handleModelBehavior(behavior));
+                }
+            };
 
     /** 当前正在流式输出的助手块（模型行为事件也落到它上面）；非流式时为 null */
     volatile ChatTimeline.AssistantBlock currentBlock;
     /** 进行中的思考增量缓冲（THINKING 为流式增量块，累积后整行重写） */
     private final StringBuilder currentThinking = new StringBuilder();
+    private int attemptThinkingLen;
     /** 思考缓冲上限：推理模型一次可能输出数万字符，只保留尾部 */
     private static final int MAX_THINKING_CHARS = 8_000;
 
@@ -319,6 +338,20 @@ public class ChatPanel extends JPanel {
         String detail = parts.length > 1 ? parts[1] : "";
         ChatTimeline.AssistantBlock block = currentBlock;
         switch (type) {
+            case "ATTEMPT_START" -> {
+                if (block != null) block.checkpointAttempt();
+                attemptThinkingLen = currentThinking.length();
+            }
+            case "RETRYING" -> {
+                if (block != null) block.rollbackAttempt();
+                if (currentThinking.length() > attemptThinkingLen) {
+                    currentThinking.setLength(Math.max(0, attemptThinkingLen));
+                }
+                if (detail != null && !detail.isEmpty()) {
+                    if (block != null) block.addRetryNotice("连接中断，正在自动重试：" + detail);
+                }
+                debugLog("流式连接中断，自动重试: " + (detail == null ? 0 : detail.length()) + " 字符");
+            }
             case "THINKING" -> {
                 // 流式增量块：累积后整行重写（块内部截断到 160 字）
                 if (detail != null && !detail.isEmpty()) {
@@ -416,8 +449,6 @@ public class ChatPanel extends JPanel {
 
         final long runEpoch = boundEpoch;
         currentWorker = new SwingWorker<Void, String>() {
-            private final StringBuilder fullResponse = new StringBuilder();
-
             @Override
             protected Void doInBackground() {
                 try {
@@ -462,7 +493,6 @@ public class ChatPanel extends JPanel {
 
                     java.util.function.Consumer<String> chunkHandler = chunk -> {
                         if (isCancelled() || !isStreaming || runId != streamRunId) return;
-                        fullResponse.append(chunk);
                         block.append(chunk);
                     };
 
@@ -479,7 +509,7 @@ public class ChatPanel extends JPanel {
                         apiClient.removeModelBehaviorConsumer(modelBehaviorConsumer);
                     }
 
-                    debugLog("AI API调用完成，fullResponse长度: " + fullResponse.length());
+                    debugLog("AI API调用完成，回复长度: " + block.text().length());
                 } catch (Exception e) {
                     if (isCancelled() || runId != streamRunId) return null;
                     SwingUtilities.invokeLater(() -> {
@@ -496,7 +526,7 @@ public class ChatPanel extends JPanel {
                     // 迟到的 done（切过项目/会话）不得写进新项目的历史
                     if (runId != streamRunId || runEpoch != apiClient.projectEpoch()) return;
                     if (!isCancelled()) {
-                        addToSharedHistory("AI助手", fullResponse.toString(), false);
+                        addToSharedHistory("AI助手", block.text(), false);
                         // 流式内容已经直接渲染进时间线了。addToSharedHistory 故意不推进游标
                         // （否则普通消息在 listener 触发的 sync 里会被跳过），所以这里必须显式补上，
                         // 否则 addChatUiEntry 触发的 sharedHistoryListener 会把同一条回复再渲染一遍。

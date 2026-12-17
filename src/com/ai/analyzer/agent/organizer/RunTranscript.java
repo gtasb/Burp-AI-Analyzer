@@ -76,6 +76,47 @@ public final class RunTranscript {
     private long totalChars;
     private boolean overflow;
 
+    /** 检查点：用于流式重试时丢弃失败模型调用产生的半截文本/工具条目。 */
+    public static final class Mark {
+        final int entryCount;
+        final int toolCount;
+        final long totalChars;
+        final boolean overflow;
+        final Text lastText;
+        final int lastTextLen;
+
+        Mark(int entryCount, int toolCount, long totalChars, boolean overflow, Text lastText, int lastTextLen) {
+            this.entryCount = entryCount;
+            this.toolCount = toolCount;
+            this.totalChars = totalChars;
+            this.overflow = overflow;
+            this.lastText = lastText;
+            this.lastTextLen = lastTextLen;
+        }
+    }
+
+    public synchronized Mark mark() {
+        Text lastText = entries.isEmpty() ? null
+                : (entries.get(entries.size() - 1) instanceof Text t ? t : null);
+        return new Mark(entries.size(), toolCount, totalChars, overflow,
+                lastText, lastText == null ? 0 : lastText.sb.length());
+    }
+
+    /** 回滚到 {@link #mark()} 时的状态：只保留检查点之前的条目，配额计数一并恢复。 */
+    public synchronized void rollback(Mark mark) {
+        if (mark == null) return;
+        while (entries.size() > mark.entryCount) {
+            entries.remove(entries.size() - 1);
+        }
+        // 检查点最后一项若是文本，失败尝试的 text(delta) 会直接续写同一个 Text 条目，需截回原长度
+        if (mark.lastText != null && mark.lastText.sb.length() > mark.lastTextLen) {
+            mark.lastText.sb.setLength(mark.lastTextLen);
+        }
+        toolCount = mark.toolCount;
+        totalChars = mark.totalChars;
+        overflow = mark.overflow;
+    }
+
     public synchronized void text(String delta) {
         if (delta == null || delta.isEmpty()) return;
         Text t = entries.isEmpty() || !(entries.get(entries.size() - 1) instanceof Text last) ? null : last;

@@ -57,6 +57,9 @@ public class ReActAgentRuntime implements AgentRuntime {
 
     private final long chatTimeoutMs;
     private final int maxIters;
+    private final int streamMaxRetries;
+    private final long streamRetryBaseBackoffMs;
+    private final long streamRetryMaxBackoffMs;
     private final List<io.agentscope.core.skill.repository.AgentSkillRepository> skillRepositories;
     /**
      * 在途的 chat（被动侧多请求并发）。cancelAll/shutdown 对每个发取消信号。
@@ -87,6 +90,9 @@ public class ReActAgentRuntime implements AgentRuntime {
         this.toolkit = builder.toolkit;
         this.chatTimeoutMs = builder.chatTimeoutMs;
         this.maxIters = builder.maxIters;
+        this.streamMaxRetries = builder.streamMaxRetries;
+        this.streamRetryBaseBackoffMs = builder.streamRetryBaseBackoffMs;
+        this.streamRetryMaxBackoffMs = builder.streamRetryMaxBackoffMs;
         this.skillRepositories = builder.skillRepositories;
     }
 
@@ -162,28 +168,72 @@ public class ReActAgentRuntime implements AgentRuntime {
         try {
             // 每请求一个 agent，用后即关（AutoCloseable）
             try (ReActAgent agent = buildAgent()) {
-                reactor.core.publisher.Flux<AgentEvent> stream =
-                        agent.streamEvents(asMessages, ctx)
-                                .doOnNext(event -> {
-                                    if (!run.cancelled) translate(event, listener);
-                                })
-                                // 取消信号：取消上游并让下游 complete，blockLast 立即返回
-                                .takeUntilOther(run.cancelSignal.asMono())
-                                .doOnComplete(() -> {
-                                    if (!run.cancelled) listener.onComplete();
-                                })
-                                .doOnError(error -> {
-                                    if (run.cancelled) return;
-                                    listener.onEvent(RuntimeEvent.error(error));
-                                    listener.onError(error);
-                                    future.completeExceptionally(error);
-                                });
-                // blockLast(Duration) 内部直接调 timeout.toNanos()，传 null 会 NPE；
-                // 不限时（chatTimeoutMs <= 0，默认）必须用无参重载（仍可经订阅取消打断）。
-                if (timeout() != null) {
-                    stream.blockLast(timeout());
-                } else {
-                    stream.blockLast();
+                List<Msg> currentMessages = asMessages;
+                int consecutiveFailures = 0;
+                while (!run.cancelled) {
+                    final boolean[] attemptHadOutput = {false};
+                    final boolean[] progress = {false};
+                    reactor.core.publisher.Flux<AgentEvent> stream =
+                            agent.streamEvents(currentMessages, ctx)
+                                    .doOnNext(event -> {
+                                        if (!run.cancelled) {
+                                            trackAttempt(event, attemptHadOutput, progress);
+                                            translate(event, listener);
+                                        }
+                                    })
+                                    // 取消信号：取消上游并让下游 complete，blockLast 立即返回
+                                    .takeUntilOther(run.cancelSignal.asMono())
+                                    .doOnComplete(() -> {
+                                        if (!run.cancelled) listener.onComplete();
+                                    });
+                    Throwable streamError = null;
+                    try {
+                        // blockLast(Duration) 内部直接调 timeout.toNanos()，传 null 会 NPE；
+                        // 不限时（chatTimeoutMs <= 0，默认）必须用无参重载（仍可经订阅取消打断）。
+                        if (timeout() != null) {
+                            stream.blockLast(timeout());
+                        } else {
+                            stream.blockLast();
+                        }
+                    } catch (Exception e) {
+                        streamError = e;
+                    }
+                    if (run.cancelled) {
+                        break;
+                    }
+                    if (streamError != null) {
+                        if (progress[0]) {
+                            consecutiveFailures = 0;
+                        }
+                        // 与 active 运行时一致：已输出过可见内容后的中途断流
+                        // （SSE 读超时/连接重置）由运行时兜底回滚并复用会话状态重试。
+                        boolean canRetry = streamMaxRetries > 0
+                                && consecutiveFailures < streamMaxRetries
+                                && attemptHadOutput[0]
+                                && StreamRetryPolicy.isRetryable(streamError);
+                        if (canRetry) {
+                            consecutiveFailures++;
+                            long backoff = StreamRetryPolicy.backoffMs(consecutiveFailures,
+                                    streamRetryBaseBackoffMs, streamRetryMaxBackoffMs);
+                            String reason = StreamRetryPolicy.describe(streamError);
+                            String notice = "第 " + consecutiveFailures + "/" + streamMaxRetries
+                                    + " 次自动重试：" + reason;
+                            com.ai.analyzer.util.AppLogBuffer.info("ReActAgentRuntime",
+                                    "流式请求中断，将回滚本次未完成输出并自动重试（等待 " + backoff + "ms）: " + notice);
+                            listener.onEvent(RuntimeEvent.retrying(notice));
+                            sleepCancellable(run, backoff);
+                            if (run.cancelled) {
+                                break;
+                            }
+                            currentMessages = List.of();
+                            continue;
+                        }
+                        listener.onEvent(RuntimeEvent.error(streamError));
+                        listener.onError(streamError);
+                        future.completeExceptionally(streamError);
+                        break;
+                    }
+                    break;
                 }
             }
             if (run.cancelled) {
@@ -244,12 +294,52 @@ public class ReActAgentRuntime implements AgentRuntime {
         return activeRuns.size();
     }
 
+    /** 记录当前模型调用尝试是否流出过可见内容、是否已有成功进展。 */
+    private static void trackAttempt(AgentEvent event, boolean[] attemptHadOutput, boolean[] progress) {
+        if (event instanceof io.agentscope.core.event.ModelCallStartEvent) {
+            attemptHadOutput[0] = false;
+        } else if (event instanceof TextBlockDeltaEvent e) {
+            if (e.getDelta() != null && !e.getDelta().isEmpty()) attemptHadOutput[0] = true;
+        } else if (event instanceof ThinkingBlockDeltaEvent e) {
+            if (e.getDelta() != null && !e.getDelta().isEmpty()) attemptHadOutput[0] = true;
+        } else if (event instanceof io.agentscope.core.event.ToolCallStartEvent
+                || event instanceof io.agentscope.core.event.ToolCallDeltaEvent
+                || event instanceof io.agentscope.core.event.ToolCallEndEvent) {
+            attemptHadOutput[0] = true;
+        } else if (event instanceof ToolResultEndEvent) {
+            attemptHadOutput[0] = true;
+            progress[0] = true;
+        } else if (event instanceof io.agentscope.core.event.ModelCallEndEvent) {
+            progress[0] = true;
+        } else if (event instanceof AgentResultEvent) {
+            progress[0] = true;
+        }
+    }
+
+    /** 可被取消打断的退避等待。 */
+    private static void sleepCancellable(ChatRun run, long millis) {
+        if (millis <= 0) return;
+        long deadline = System.nanoTime() + millis * 1_000_000L;
+        while (!run.cancelled) {
+            long remainMs = (deadline - System.nanoTime()) / 1_000_000L;
+            if (remainMs <= 0) return;
+            try {
+                Thread.sleep(Math.min(remainMs, 100L));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
     /** 将 AgentScope 类型化事件翻译为 UI/扫描管理器关注的 {@link RuntimeEvent}。 */
     private static void translate(AgentEvent event, RuntimeEventListener listener) {
         if (event == null) {
             return;
         }
-        if (event instanceof TextBlockDeltaEvent e) {
+        if (event instanceof io.agentscope.core.event.ModelCallStartEvent) {
+            listener.onEvent(RuntimeEvent.modelStart());
+        } else if (event instanceof TextBlockDeltaEvent e) {
             String delta = e.getDelta();
             if (delta != null && !delta.isEmpty()) {
                 listener.onEvent(RuntimeEvent.textDelta(delta));
@@ -353,7 +443,23 @@ public class ReActAgentRuntime implements AgentRuntime {
          * 且原值全代码库无人覆盖，等于每次分析都被硬卡死。 */
         private long chatTimeoutMs = 0;
         private int maxIters = 15;
+        private int streamMaxRetries = AgentScopeAgentRuntime.DEFAULT_STREAM_MAX_RETRIES;
+        private long streamRetryBaseBackoffMs = AgentScopeAgentRuntime.DEFAULT_STREAM_RETRY_BASE_BACKOFF_MS;
+        private long streamRetryMaxBackoffMs = AgentScopeAgentRuntime.DEFAULT_STREAM_RETRY_MAX_BACKOFF_MS;
         private List<io.agentscope.core.skill.repository.AgentSkillRepository> skillRepositories;
+
+        /** 流式中途失败（已输出部分内容）的自动重试次数上限；0 关闭。 */
+        public Builder streamMaxRetries(int streamMaxRetries) {
+            this.streamMaxRetries = Math.max(0, streamMaxRetries);
+            return this;
+        }
+
+        /** 流式重试退避：baseMs 起步指数翻倍，上限 maxMs。 */
+        public Builder streamRetryBackoffMs(long baseMs, long maxMs) {
+            this.streamRetryBaseBackoffMs = Math.max(0, baseMs);
+            this.streamRetryMaxBackoffMs = Math.max(0, maxMs);
+            return this;
+        }
 
         public Builder agentName(String agentName) {
             this.agentName = agentName;

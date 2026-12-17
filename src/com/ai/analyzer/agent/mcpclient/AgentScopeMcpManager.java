@@ -60,7 +60,31 @@ public class AgentScopeMcpManager {
         McpClientWrapper shared = endpointClient(key, factory);
         SHARED_REFS.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicInteger())
                 .incrementAndGet();
-        return new SharedHandle(key, shared);
+        return new SharedHandle(key, shared.getName(), factory);
+    }
+
+    /**
+     * 丢弃失效的共享连接（仅当缓存里仍是这个实例时才移除），并异步关闭底层连接。
+     * 下一次调用/注册会通过 {@link #endpointClient} 重新建连；持有旧 SharedHandle 的
+     * toolkit 也会在下次调用时自动取到新连接，避免死 SSE 会话粘住所有 agent。
+     */
+    private static void invalidateSharedClient(String key, McpClientWrapper stale) {
+        if (key == null || stale == null) return;
+        if (SHARED_CLIENTS.remove(key, stale)) {
+            DebugContext.log("AgentScopeMcpManager", "shared_client_invalidated",
+                    Map.of("key", redact(key)));
+            AppLogBuffer.info("AgentScopeMcpManager",
+                    "共享 MCP 连接失效，下次调用自动重连: " + redact(key));
+            // 关闭可能阻塞（MCP sync close 会等优雅关闭），放后台避免拖慢失败处理/退避
+            Thread closer = new Thread(() -> {
+                try {
+                    stale.close();
+                } catch (Exception ignored) {
+                }
+            }, "mcp-stale-close");
+            closer.setDaemon(true);
+            closer.start();
+        }
     }
 
     /** 释放一次引用；归零时才真正关闭底层连接。 */
@@ -95,57 +119,113 @@ public class AgentScopeMcpManager {
 
     /** 引用计数包装：Toolkit 关闭只减引用，不直接关闭共享连接。 */
     private static final class SharedHandle extends McpClientWrapper {
+        /** listTools 是注册/重连探测路径：短超时快速判定旧 SSE 会话已死，避免干等 60s。 */
+        static volatile Duration listToolsTimeout = Duration.ofSeconds(10);
+
         private final String key;
-        private final McpClientWrapper delegate;
+        private final CheckedSupplier<McpClientWrapper> factory;
         private final java.util.concurrent.atomic.AtomicBoolean released =
                 new java.util.concurrent.atomic.AtomicBoolean();
 
-        SharedHandle(String key, McpClientWrapper delegate) {
-            super(delegate.getName());
+        SharedHandle(String key, String name, CheckedSupplier<McpClientWrapper> factory) {
+            super(name == null || name.isBlank() ? "shared-mcp" : name);
             this.key = key;
-            this.delegate = delegate;
+            this.factory = factory;
+        }
+
+        private McpClientWrapper delegate() throws Exception {
+            McpClientWrapper current = SHARED_CLIENTS.get(key);
+            if (current != null && current.isInitialized()) {
+                return current;
+            }
+            return endpointClient(key, factory);
         }
 
         @Override
         public boolean isInitialized() {
-            return delegate.isInitialized();
+            McpClientWrapper current = SHARED_CLIENTS.get(key);
+            return current != null && current.isInitialized();
         }
 
         @Override
         public boolean isPropagateMeta() {
-            return delegate.isPropagateMeta();
+            try {
+                return delegate().isPropagateMeta();
+            } catch (Exception e) {
+                return false;
+            }
         }
 
         @Override
         public void setPropagateMeta(boolean propagateMeta) {
-            delegate.setPropagateMeta(propagateMeta);
+            try {
+                delegate().setPropagateMeta(propagateMeta);
+            } catch (Exception ignored) {
+            }
         }
 
         @Override
         public reactor.core.publisher.Mono<Void> initialize() {
-            return delegate.initialize();
+            return reactor.core.publisher.Mono.defer(() -> withDelegate(delegate -> delegate.initialize()));
         }
 
         @Override
         public reactor.core.publisher.Mono<List<io.modelcontextprotocol.spec.McpSchema.Tool>> listTools() {
-            return delegate.listTools();
+            return listToolsAttempt(0);
+        }
+
+        /**
+         * 在 boundedElastic 上解析/重建共享连接（endpointClient 内部会同步 block 握手，
+         * timeout 回调线程属于 parallel 调度器，不能在它上面直接 block），再调用 listTools。
+         */
+        private <T> reactor.core.publisher.Mono<T> withDelegate(
+                java.util.function.Function<McpClientWrapper,
+                        reactor.core.publisher.Mono<T>> action) {
+            return reactor.core.publisher.Mono
+                    .fromCallable(() -> delegate())
+                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                    .flatMap(action);
+        }
+
+        private reactor.core.publisher.Mono<List<io.modelcontextprotocol.spec.McpSchema.Tool>> listToolsAttempt(int attempt) {
+            return withDelegate(current -> current.listTools()
+                    .timeout(listToolsTimeout)
+                    .onErrorResume(err -> {
+                        invalidateSharedClient(key, current);
+                        if (attempt >= 1) {
+                            return reactor.core.publisher.Mono.error(err);
+                        }
+                        return reactor.core.publisher.Mono.defer(() -> listToolsAttempt(attempt + 1));
+                    }));
         }
 
         @Override
         public io.modelcontextprotocol.spec.McpSchema.Tool getCachedTool(String name) {
-            return delegate.getCachedTool(name);
+            try {
+                return delegate().getCachedTool(name);
+            } catch (Exception e) {
+                return null;
+            }
         }
 
         @Override
         public reactor.core.publisher.Mono<io.modelcontextprotocol.spec.McpSchema.CallToolResult> callTool(
                 String toolName, Map<String, Object> arguments) {
-            return delegate.callTool(toolName, arguments);
+            return callTool(toolName, arguments, null);
         }
 
         @Override
         public reactor.core.publisher.Mono<io.modelcontextprotocol.spec.McpSchema.CallToolResult> callTool(
                 String toolName, Map<String, Object> arguments, Map<String, Object> meta) {
-            return delegate.callTool(toolName, arguments, meta);
+            return withDelegate(current -> {
+                reactor.core.publisher.Mono<io.modelcontextprotocol.spec.McpSchema.CallToolResult> call =
+                        meta == null
+                                ? current.callTool(toolName, arguments)
+                                : current.callTool(toolName, arguments, meta);
+                // 连接级异常：驱逐失效共享连接，后续调用自动重连；不自动重试 callTool
+                // （发包/写文件等工具可能已产生副作用，重复执行风险更大）
+                return call.doOnError(err -> invalidateSharedClient(key, current));
+            });
         }
 
         @Override

@@ -22,6 +22,7 @@ public class ChatTimeline extends JPanel {
 
     private final JPanel content = new ScrollablePanel();
     private final JScrollPane scroll;
+    private final JButton jumpToBottomButton;
     private AssistantBlock currentAssistant;
     private OrganizerBlock currentOrganizer;
 
@@ -32,7 +33,102 @@ public class ChatTimeline extends JPanel {
         scroll = new JScrollPane(content);
         scroll.setBorder(null);
         scroll.getVerticalScrollBar().setUnitIncrement(18);
-        add(scroll, BorderLayout.CENTER);
+        jumpToBottomButton = buildJumpToBottomButton();
+        JPanel overlay = new JPanel(null) {
+            @Override
+            public void doLayout() {
+                int w = getWidth();
+                int h = getHeight();
+                scroll.setBounds(0, 0, w, h);
+                int size = 34;
+                int x = Math.max(0, w - size - 18);
+                int y = Math.max(0, h - size - 14);
+                jumpToBottomButton.setBounds(x, y, size, size);
+            }
+        };
+        overlay.setOpaque(false);
+        overlay.add(jumpToBottomButton);
+        overlay.add(scroll);
+        scroll.setOpaque(false);
+        add(overlay, BorderLayout.CENTER);
+        scroll.getVerticalScrollBar().addAdjustmentListener(e -> updateJumpToBottomButton());
+        scroll.getViewport().addChangeListener(e -> updateJumpToBottomButton());
+    }
+
+    private JButton buildJumpToBottomButton() {
+        JButton b = new JButton(new DownArrowIcon());
+        b.setToolTipText("跳到最新消息");
+        b.setFocusable(false);
+        b.setVisible(false);
+        b.setMargin(new Insets(0, 0, 0, 0));
+        b.setPreferredSize(new Dimension(34, 34));
+        b.setContentAreaFilled(true);
+        b.setBorderPainted(true);
+        b.setOpaque(true);
+        Color panelBg = UIManager.getColor("Panel.background");
+        Color border = UIManager.getColor("Component.borderColor");
+        if (border == null) border = UIStyles.SYSTEM_MSG_FG;
+        b.setBackground(panelBg != null ? panelBg : Color.WHITE);
+        b.setBorder(BorderFactory.createLineBorder(border, 1));
+        b.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        b.addActionListener(e -> scrollToBottom());
+        return b;
+    }
+
+    /** 向下箭头的自定义绘制图标（不依赖字体字形，避免 Burp 主题缺字变成方框）。 */
+    private static final class DownArrowIcon implements Icon {
+        @Override
+        public int getIconWidth() {
+            return 16;
+        }
+
+        @Override
+        public int getIconHeight() {
+            return 16;
+        }
+
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                Color fg = c.getForeground();
+                g2.setColor(fg != null ? fg : UIStyles.textColor());
+                g2.setStroke(new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                int cx = x + getIconWidth() / 2;
+                g2.drawLine(cx, y + 2, cx, y + getIconHeight() - 4);
+                g2.drawLine(cx - 4, y + getIconHeight() - 8, cx, y + getIconHeight() - 4);
+                g2.drawLine(cx + 4, y + getIconHeight() - 8, cx, y + getIconHeight() - 4);
+            } finally {
+                g2.dispose();
+            }
+        }
+    }
+
+    private void scrollToBottom() {
+        JScrollBar bar = scroll.getVerticalScrollBar();
+        bar.setValue(Math.max(0, bar.getMaximum() - bar.getVisibleAmount()));
+        updateJumpToBottomButton();
+    }
+
+    private void scheduleJumpButtonUpdate() {
+        SwingUtilities.invokeLater(this::updateJumpToBottomButton);
+    }
+
+    private void updateJumpToBottomButton() {
+        if (jumpToBottomButton == null) return;
+        JScrollBar bar = scroll.getVerticalScrollBar();
+        int max = bar.getMaximum();
+        int visible = bar.getVisibleAmount();
+        int value = bar.getValue();
+        boolean hasOverflow = max > visible + 4;
+        boolean awayFromBottom = hasOverflow && (max - visible - value) > 24;
+        if (jumpToBottomButton.isVisible() != awayFromBottom) {
+            jumpToBottomButton.setVisible(awayFromBottom);
+            if (jumpToBottomButton.getParent() != null) {
+                jumpToBottomButton.getParent().repaint();
+            }
+        }
     }
 
     private java.util.List<Component> liveSnapshot;
@@ -233,7 +329,7 @@ public class ChatTimeline extends JPanel {
     /** 开始一条主动分析回复；返回流式句柄。 */
     public AssistantBlock startAssistant(String title) {
         Card card = new Card(title, null, ACCENT_AGENT);
-        AssistantBlock block = new AssistantBlock(card);
+        AssistantBlock block = new AssistantBlock(card, this::scheduleJumpButtonUpdate);
         currentAssistant = block;
         append(card);
         return block;
@@ -449,6 +545,7 @@ public class ChatTimeline extends JPanel {
             private final JButton outputLink = new JButton();
             private String fullOutput = "";
             private boolean outputExpanded = false;
+            private boolean running;
             private static final int MAX_OUTPUT_HEIGHT = 260;
 
             ToolRow(String toolName) {
@@ -621,7 +718,12 @@ public class ChatTimeline extends JPanel {
                 return d;
             }
 
+            boolean isRunning() {
+                return running;
+            }
+
             void update(String args, boolean running, boolean failed) {
+                this.running = running;
                 status.setText(running ? "调用中" : failed ? "失败" : "完成");
                 status.setForeground(failed ? UIStyles.DANGER : running ? UIStyles.hintColor() : UIStyles.textColor());
                 name.setForeground(failed ? UIStyles.DANGER : UIStyles.textColor());
@@ -685,6 +787,17 @@ public class ChatTimeline extends JPanel {
                 return streamedChars;
             }
 
+            /** 重试回滚：把该段恢复到检查点文本，并重置流式计数。 */
+            void resetTo(String text) {
+                String t = text == null ? "" : text;
+                setText("");
+                try {
+                    getDocument().insertString(0, t, null);
+                } catch (Exception ignored) {
+                }
+                streamedChars = t.length();
+            }
+
             /**
              * 高度自算（不依赖 super.getPreferredSize()）：
              * FlatTextPaneUI 的 pref 依赖组件当前 size——BoxLayout 首次布局时
@@ -744,6 +857,7 @@ public class ChatTimeline extends JPanel {
         }
 
         private final Card card;
+        private final Runnable onContentChanged;
         /** 交错容器：TextSection 与 ToolRow 按到达顺序排列 */
         private final JPanel flow = new JPanel();
         private final JLabel thinking = new JLabel(" ");
@@ -755,9 +869,123 @@ public class ChatTimeline extends JPanel {
         private final javax.swing.Timer renderTimer;
         private volatile boolean dirty;
         private boolean finished;
+        /** 当前显示中的「连接中断，正在自动重试」提示；重试恢复输出后自动移除 */
+        private JLabel retryNotice;
+        /** 插入提示时的 buffer 长度：后续恢复输出（buffer 增长）即移除提示 */
+        private int retryNoticeAtBufferLen;
+        /** 最近一次模型调用的检查点：流式重试失败时回滚到该状态 */
+        private AttemptCheckpoint attemptCheckpoint;
 
-        AssistantBlock(Card card) {
+        private static final class AttemptCheckpoint {
+            final int bufferLen;
+            final int flowCount;
+            final int sectionBaseOffset;
+            final TextSection currentText;
+            final String thinkingText;
+
+            AttemptCheckpoint(int bufferLen, int flowCount, int sectionBaseOffset,
+                              TextSection currentText, String thinkingText) {
+                this.bufferLen = bufferLen;
+                this.flowCount = flowCount;
+                this.sectionBaseOffset = sectionBaseOffset;
+                this.currentText = currentText;
+                this.thinkingText = thinkingText;
+            }
+        }
+
+        /** 记录检查点（EDT）：每次模型调用开始时调用；失败重试时只回滚到该点。 */
+        public void checkpointAttempt() {
+            synchronized (buffer) {
+                attemptCheckpoint = new AttemptCheckpoint(buffer.length(), flow.getComponentCount(),
+                        sectionBaseOffset, currentText, thinking.getText());
+            }
+        }
+
+        /**
+         * 回滚到最近一次 {@link #checkpointAttempt()}（EDT）：移除本次失败尝试新增的工具行/文本段，
+         * 截断缓冲并恢复检查点文本段，之前已完成的模型调用/工具调用输出原样保留。
+         */
+        public void rollbackAttempt() {
+            AttemptCheckpoint cp = attemptCheckpoint;
+            if (cp == null) return;
+            attemptCheckpoint = null;
+            dirty = false;
+            while (flow.getComponentCount() > cp.flowCount) {
+                flow.remove(flow.getComponentCount() - 1);
+            }
+            int len;
+            synchronized (buffer) {
+                if (buffer.length() > cp.bufferLen) buffer.setLength(cp.bufferLen);
+                len = buffer.length();
+            }
+            sectionBaseOffset = cp.sectionBaseOffset;
+            currentText = cp.currentText;
+            int start = Math.min(Math.max(cp.sectionBaseOffset, 0), len);
+            String slice;
+            synchronized (buffer) {
+                slice = buffer.substring(start);
+            }
+            currentText.resetTo(slice);
+            thinking.setText(cp.thinkingText == null ? " " : cp.thinkingText);
+            flow.revalidate();
+            flow.repaint();
+            card.setStatus("生成中…");
+        }
+
+        /**
+         * 在流内插入「连接中断，正在自动重试」提示（EDT）：后续恢复输出排在其下方，
+         * 并在下一次成功收到文本/思考/工具事件时自动移除，不会一直挂在时间线底部。
+         */
+        public void addRetryNotice(String text) {
+            dirty = false;
+            render();
+            if (retryNotice != null) {
+                flow.remove(retryNotice);
+                retryNotice = null;
+            }
+            JLabel label = new JLabel(text == null ? "" : text);
+            UIStyles.setFont(label, 11f, Font.PLAIN);
+            label.setForeground(UIStyles.hintColor());
+            label.setBorder(new EmptyBorder(2, 6, 2, 2));
+            label.setAlignmentX(Component.LEFT_ALIGNMENT);
+            flow.add(label);
+            retryNotice = label;
+            synchronized (buffer) {
+                sectionBaseOffset = buffer.length();
+                retryNoticeAtBufferLen = buffer.length();
+            }
+            currentText = new TextSection();
+            flow.add(currentText);
+            flow.revalidate();
+            flow.repaint();
+            card.setStatus("连接中断，正在重试…");
+            scheduleContentChanged();
+        }
+
+        private void dismissRetryNotice() {
+            if (retryNotice == null) return;
+            flow.remove(retryNotice);
+            retryNotice = null;
+            // 检查点若是在提示插入之后打的，flowCount 含该提示；移除后同步扣掉，
+            // 保证本次尝试随后再失败时 rollback 仍能准确移除新增的工具/文本段。
+            AttemptCheckpoint cp = attemptCheckpoint;
+            if (cp != null && cp.flowCount > flow.getComponentCount()) {
+                attemptCheckpoint = new AttemptCheckpoint(cp.bufferLen, flow.getComponentCount(),
+                        cp.sectionBaseOffset, cp.currentText, cp.thinkingText);
+            }
+            flow.revalidate();
+            flow.repaint();
+            card.setStatus(finished ? "完成" : "生成中…");
+            scheduleContentChanged();
+        }
+
+        private void scheduleContentChanged() {
+            if (onContentChanged != null) onContentChanged.run();
+        }
+
+        AssistantBlock(Card card, Runnable onContentChanged) {
             this.card = card;
+            this.onContentChanged = onContentChanged;
             flow.setLayout(new BoxLayout(flow, BoxLayout.Y_AXIS));
             flow.setOpaque(false);
             currentText = new TextSection();
@@ -826,6 +1054,9 @@ public class ChatTimeline extends JPanel {
             String compact = text.replaceAll("\\s+", " ").trim();
             if (compact.length() > 160) compact = compact.substring(0, 159) + "…";
             thinking.setText(compact.isEmpty() ? " " : "思考：" + compact);
+            if (!compact.isEmpty() && retryNotice != null) {
+                dismissRetryNotice();
+            }
         }
 
         /**
@@ -842,6 +1073,8 @@ public class ChatTimeline extends JPanel {
             // 先把当前段的挂起文本冲出来（冻结的段必须是完整的）
             dirty = false;
             render();
+            // 重试恢复后成功产出工具调用：移除「连接中断」提示，避免残留
+            dismissRetryNotice();
             // 复用规则：从后往前找同名 ToolRow，且它与末尾之间只有「空文本段」
             // （START 后 END 事件通常紧跟，中间不会出现新正文）——则 END 更新那一行；
             // 否则一律新建（同名工具的第二次调用是新调用，必须有自己的行 + 新文本段）
@@ -851,7 +1084,7 @@ public class ChatTimeline extends JPanel {
                 if (c instanceof TextSection ts && ts.getText().isBlank()) {
                     continue; // 空段不阻断配对
                 }
-                if (c instanceof ToolRow tr && tr.toolName.equals(tool)) {
+                if (c instanceof ToolRow tr && tr.toolName.equals(tool) && tr.isRunning()) {
                     row = tr;
                 }
                 break; // 遇到非空文本段或不同工具行：配对终止
@@ -869,6 +1102,7 @@ public class ChatTimeline extends JPanel {
             row.update(args, running, failed);
             flow.revalidate();
             flow.repaint();
+            scheduleContentChanged();
         }
 
         /** TOOL_OUTPUT：按 addTool 同样的配对规则找最近同名工具行，把输出挂上去（默认折叠）。 */
@@ -886,6 +1120,7 @@ public class ChatTimeline extends JPanel {
                     tr.setOutput(output);
                     flow.revalidate();
                     flow.repaint();
+                    scheduleContentChanged();
                 }
                 break; // 遇到非空文本段或不同工具行：配对终止（输出找不到主则丢弃，避免错挂）
             }
@@ -897,6 +1132,13 @@ public class ChatTimeline extends JPanel {
             renderTimer.stop();
             thinking.setText(" ");
             finished = true;
+            if (retryNotice != null) {
+                // 本轮结束仍残留的提示不再保留在时间线里（失败信息由上层单独展示）
+                flow.remove(retryNotice);
+                retryNotice = null;
+                flow.revalidate();
+                flow.repaint();
+            }
             // 每个文本段分别做 Markdown 渲染（分段后每段独立解析，跨工具行的
             // 表格/代码块各自完整，不会因工具行插入被拆断）
             for (int i = 0; i < flow.getComponentCount(); i++) {
@@ -906,6 +1148,7 @@ public class ChatTimeline extends JPanel {
                 }
             }
             card.setStatus("完成");
+            scheduleContentChanged();
         }
 
         /** 流式帧：把 buffer 中本段起点之后的新增字符以纯文本追加到当前文本段。 */
@@ -915,12 +1158,19 @@ public class ChatTimeline extends JPanel {
                 snapshot = buffer.toString();
             }
             if (snapshot.isEmpty()) return;
+            if (retryNotice != null && snapshot.length() > retryNoticeAtBufferLen) {
+                // 重试已恢复并产出新文本：移除「连接中断」提示
+                dismissRetryNotice();
+            }
             String expected = snapshot.substring(Math.min(sectionBaseOffset, snapshot.length()));
             int have = currentText.streamedChars();
             if (expected.length() > have) {
                 currentText.appendDelta(expected.substring(have));
             }
-            card.setStatus("生成中… " + snapshot.length() + " 字符");
+            if (retryNotice == null) {
+                card.setStatus("生成中… " + snapshot.length() + " 字符");
+            }
+            scheduleContentChanged();
         }
     }
 
