@@ -259,13 +259,33 @@ public class SettingsPanel {
         panel.add(bottom, BorderLayout.SOUTH);
 
         Runnable refresh = () -> refreshCacheSizes(rows, pathLabel, statusLabel);
+        cacheRefresh = refresh;
         refreshButton.addActionListener(e -> refresh.run());
         clearButton.addActionListener(e -> clearSelectedCaches(rows, statusLabel, refresh));
 
-        // 首次打开时延后计算，避免构造阶段阻塞 EDT
+        // 首次打开时延后计算，避免构造阶段阻塞 EDT；之后每次切到本页/切换项目/保存设置都重算，
+        // 避免显示构造时（工作区根尚未从设置加载、仍是回落目录）的过期路径与 0 字节统计
+        panel.addHierarchyListener(e -> {
+            if ((e.getChangeFlags() & java.awt.event.HierarchyEvent.SHOWING_CHANGED) != 0
+                    && panel.isShowing()) {
+                refresh.run();
+            }
+        });
         SwingUtilities.invokeLater(refresh);
         return panel;
     }
+
+    /** 供宿主在切换项目/保存设置后触发缓存页重新统计（EDT）。 */
+    public void refreshCachePanel() {
+        Runnable r = cacheRefresh;
+        if (r != null) {
+            if (SwingUtilities.isEventDispatchThread()) r.run();
+            else SwingUtilities.invokeLater(r);
+        }
+    }
+
+    /** 缓存页刷新动作（标签页创建后赋值）。 */
+    private Runnable cacheRefresh;
 
     private String cacheBaseDir() {
         String projectDir = host != null ? host.currentProjectDataDir() : null;
@@ -3070,6 +3090,7 @@ public class SettingsPanel {
         }
         applyPassiveScanFilters();
         syncApiConfigToSidebar();
+        refreshCachePanel();
     }
 
     private void setPromptTextForAllModes(String text) {

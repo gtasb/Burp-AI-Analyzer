@@ -369,6 +369,7 @@ public class AIAnalyzerTab extends JPanel {
             activeSessionWorkspace.reloadForCurrentProject(projectManager.current());
         }
         rebuildPassiveScanTable();
+        if (settingsPanel != null) settingsPanel.refreshCachePanel();
         api.logging().logToOutput("[Project] 当前项目: " + projectManager.current().project().name());
     }
 
